@@ -76,10 +76,12 @@ products:
         Operator will confirm receipt within 1 business day.
     description: "Designer access for one year (bank transfer)"
 
-  # ── The one ticket (a beach's financial engine): the beach for a while, its
-  # payment also written as one IN line at the shore, in a ledger only this
-  # machine writes. The beach's site links here with ?held_by=, ?for= and ?from=;
-  # a Stripe price with a customer-chosen amount lets the buyer pick the sum. ──
+  # ── The one ticket (a beach's financial engine): whatever a thing's own law
+  # offers, its payment also written as one IN line at the shore, in a ledger
+  # only this machine writes. The beach's site links here with ?held_by=, ?for=,
+  # ?as=, ?from= and ?amount= (pence); the price and the while are the law's,
+  # read from the beach's engine at checkout (terms), never from the link, and
+  # sold only where the law names this product's address as its machine. ──
   - id: ticket
     title: "A ticket for the beach"
     sed: sed:beach-tickets
@@ -89,8 +91,8 @@ products:
     shore_ledger: ledger:shore-tickets
     price:
       driver: stripe
-      stripe_price_id: price_REPLACE_ME_custom_amount
-    description: "The beach for a month: everything live while it lasts, the money following where your time goes."
+      terms: https://example.com/api/engine
+    description: "Whatever a thing's own law offers: its pages and live play, a seat, or a colour's key, for the while its law names."
 
 verifier:
   # Collectives this agent's verifier worker watches. If omitted,

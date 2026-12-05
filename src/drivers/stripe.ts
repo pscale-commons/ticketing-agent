@@ -55,14 +55,29 @@ export class StripeDriver implements PaymentDriver {
       product_id: input.product.id,
       buyer_agent_id: input.buyer_agent_id,
     };
-    // A recurring price makes the checkout a subscription. The first period
-    // arrives as checkout.session.completed like any payment; each later
-    // period arrives as invoice.paid carrying the subscription's metadata.
-    const price = await this.stripe.prices.retrieve(input.product.price.stripe_price_id);
-    const recurring = price.type === 'recurring';
+    // THE LAW'S PRICE: a product priced by terms charges the amount the thing's
+    // law names (read by the route at checkout), made here as a one-off price.
+    // Otherwise the product's own Stripe price; a recurring one makes the
+    // checkout a subscription. The first period arrives as
+    // checkout.session.completed like any payment; each later period arrives
+    // as invoice.paid carrying the subscription's metadata.
+    let recurring = false;
+    let line_items: Stripe.Checkout.SessionCreateParams.LineItem[];
+    const fixed = input.product.price.stripe_price_id;
+    if (!fixed) {
+      if (!input.priced) throw new Error(`product ${input.product.id} is priced by the law, and no price was read`);
+      line_items = [{
+        price_data: { currency: input.priced.currency, unit_amount: input.priced.amount, product_data: { name: input.priced.name } },
+        quantity: 1,
+      }];
+    } else {
+      const price = await this.stripe.prices.retrieve(fixed);
+      recurring = price.type === 'recurring';
+      line_items = [{ price: fixed, quantity: 1 }];
+    }
     const base: Stripe.Checkout.SessionCreateParams = {
       mode: recurring ? 'subscription' : 'payment',
-      line_items: [{ price: input.product.price.stripe_price_id, quantity: 1 }],
+      line_items,
       success_url: input.success_url,
       cancel_url: input.cancel_url,
       metadata,

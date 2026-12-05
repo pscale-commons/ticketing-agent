@@ -27,6 +27,21 @@ export function issuerOf(ctx: AppContext, product: Product): string {
   return product.issuer ?? bareAgent(ctx.config.agent.id);
 }
 
+// What a purchase keeps of its sale (purchase.notes, JSON): what the ticket is for and who gives it, and, where the
+// thing's law priced it, the law's while and what it opens. A note that is not ours reads as nothing.
+type SaleNotes = {
+  shore?: { for?: string; from?: string; as?: string };
+  priced?: { amount?: number; days?: number; opens?: { kind?: string; colour?: string } };
+};
+function saleOf(purchase: PurchaseRow): SaleNotes {
+  try { const n = JSON.parse(purchase.notes ?? '{}') as SaleNotes; return n && typeof n === 'object' ? n : {}; } catch { return {}; }
+}
+// the ticket's while: the law's where it priced the ticket, else the product's
+function daysFor(product: Product, sale: SaleNotes): number {
+  const d = Number(sale.priced?.days);
+  return Number.isFinite(d) && d > 0 && d <= 3660 ? d : product.duration_days;
+}
+
 function ticketExpiry(now: Date, duration_days: number): string {
   const expiresAt = new Date(now.getTime() + duration_days * 24 * 60 * 60 * 1000);
   return expiresAt.toISOString().replace(/\.\d+Z$/, 'Z');
@@ -43,7 +58,7 @@ export type IssueInput = {
 };
 
 export type IssueResult =
-  | { ok: true; pair_id: string; issuer_side: '1' | '2'; envelope: string; registered?: string; shore?: string }
+  | { ok: true; pair_id: string; issuer_side: '1' | '2'; envelope: string; registered?: string; shore?: string; seat?: string }
   | { ok: false; reason: string };
 
 export async function issueGrain(input: IssueInput): Promise<IssueResult> {
@@ -53,10 +68,11 @@ export async function issueGrain(input: IssueInput): Promise<IssueResult> {
   const issuer_bare = issuerOf(ctx, product);
   const buyer_bare = bareAgent(purchase.buyer_agent_id);
   const passphrase = derivePassphrase(ctx.env.TICKET_AGENT_SECRET, issuer_bare, buyer_bare);
+  const sale = saleOf(purchase), days = daysFor(product, sale);
   const envelope = buildTicket({
     face: product.face,
     scope: product.scope,
-    expires: ticketExpiry(now, product.duration_days),
+    expires: ticketExpiry(now, days),
     ...(product.tier ? { tier: product.tier } : {}),
     nonce: purchase.id,
   });
@@ -102,9 +118,14 @@ export async function issueGrain(input: IssueInput): Promise<IssueResult> {
       ? await registerBuyer(ctx, product, buyer_bare, input.line, now, purchase.id, input.amount_cents ?? purchase.amount_cents ?? undefined)
       : undefined;
     const shore = product.shore_ledger
-      ? await writeShoreLine(ctx, product, purchase, buyer_bare, input.amount_cents ?? purchase.amount_cents ?? 0, now)
+      ? await writeShoreLine(ctx, product, purchase, buyer_bare, input.amount_cents ?? purchase.amount_cents ?? 0, now, days)
       : undefined;
-    return { ok: true, pair_id: grain.pair_id, issuer_side: grain.issuer_side, envelope, ...(registered ? { registered } : {}), ...(shore ? { shore } : {}) };
+    // A SEAT (a ticket whose law opens one): the holder on seats:<thing>, a list only this machine writes
+    const seat = sale.priced?.opens?.kind === 'seat' && sale.shore?.for && /^[a-z0-9][a-z0-9-]{0,63}$/.test(sale.shore.for) &&
+      sale.shore.for !== 'beach' && sale.shore.for !== 'anything'
+      ? await writeSeat(ctx, product, purchase, buyer_bare, sale.shore.for, now, days)
+      : undefined;
+    return { ok: true, pair_id: grain.pair_id, issuer_side: grain.issuer_side, envelope, ...(registered ? { registered } : {}), ...(shore ? { shore } : {}), ...(seat ? { seat } : {}) };
   } catch (err) {
     ctx.db
       .prepare("UPDATE purchases SET status = 'failed', notes = ? WHERE id = ?")
@@ -276,20 +297,40 @@ async function writeShoreLine(
   holder: string,
   amount_cents: number,
   now: Date,
+  days: number = product.duration_days,
 ): Promise<string | undefined> {
-  let terms: { for?: string; from?: string; as?: string } = {};
-  try { const n = JSON.parse(purchase.notes ?? '{}') as { shore?: { for?: string; from?: string; as?: string } }; if (n && n.shore) terms = n.shore; } catch { /* a note that is not ours */ }
+  const terms = saleOf(purchase).shore ?? {};
   // 'beach' keeps the beach itself live (≈), written 'for the beach'; 'as' names one column of what it is for
   const named = terms.for && /^[a-z0-9][a-z0-9-]{0,63}$/.test(terms.for) ? terms.for : 'anything';
   const column = terms.as && /^(makers|players|bringers)$/.test(terms.as) && named !== 'beach' ? ` · ${terms.as}` : '';
   const forWhat = named === 'beach' ? 'the beach' : named + column;
   const from = terms.from && /^[A-Za-z0-9_-]{1,32}$/.test(terms.from) ? terms.from : holder;
   const pounds = (amount_cents / 100).toFixed(amount_cents % 100 ? 2 : 0);
-  const until = ticketExpiry(now, product.duration_days).slice(0, 10);
+  const until = ticketExpiry(now, days).slice(0, 10);
   const line = `IN — £${pounds} · from ${from} · for ${forWhat} · held by ${holder} · until ${until}`;
   return appendUnderOwnKey(ctx, product, product.shore_ledger!, { _: line, '1': from, '3': now.toISOString(), '4': named === 'beach' ? 'the beach' : named, '5': pounds, '6': holder },
     `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <a thing, a thing · its column, the beach, or anything> · held by <handle> · until <date>'.`,
     purchase.id, holder, 'line written at the shore', 'shore line FAILED — ticket stands; write the IN line by hand');
+}
+
+// A SEAT (the block financial-engine 1.1113: writing, 'a seat on a list only the machine writes'): a ticket whose
+// thing's law opens a seat writes its holder on seats:<thing>, founded latched to this machine's own key the first
+// time and appended to under it ever after, so no one else can add a seat. Whoever keeps the thing reads the list
+// to let the holder write. A list that cannot be written never undoes the ticket.
+async function writeSeat(
+  ctx: AppContext,
+  product: Product,
+  purchase: PurchaseRow,
+  holder: string,
+  thing: string,
+  now: Date,
+  days: number,
+): Promise<string | undefined> {
+  const until = ticketExpiry(now, days).slice(0, 10);
+  const date = now.toISOString().slice(0, 10);
+  return appendUnderOwnKey(ctx, product, `seats:${thing}`, { _: `${holder} — ${date} · until ${until}`, '1': holder, '3': now.toISOString() },
+    `THE SEATS of ${thing}: one line for each ticket its law sells that opens a seat, '<handle> — <date> · until <date>', appended by the ticket machine alone under its own key and never rewritten, so no one else can add one. Whoever keeps ${thing} reads it to let a holder write while their seat lasts.`,
+    purchase.id, holder, 'seat written', 'seat FAILED — ticket stands; write the seat by hand');
 }
 
 // The place-value of a sum's first digit, in whole pounds: £50 → 1, £500 → 2,

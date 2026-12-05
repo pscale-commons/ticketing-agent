@@ -61,7 +61,14 @@ export interface Product {
 }
 
 export type PriceConfig =
-  | { driver: 'stripe'; stripe_price_id: string }
+  // A Stripe price is one of two: a fixed price made in Stripe (stripe_price_id), or
+  // THE LAW'S PRICE (terms): the beach's engine reading, e.g.
+  // https://happyseaurchin.com/api/engine, which says for each thing what its
+  // own law asks (the block financial-engine 1.1113), read at every checkout and
+  // charged as that amount, so a maker sets a price without the operator making
+  // one in Stripe. A product priced by terms keeps a shore_ledger.
+  | { driver: 'stripe'; stripe_price_id: string; terms?: undefined }
+  | { driver: 'stripe'; terms: string; stripe_price_id?: undefined }
   | { driver: 'gift'; gifters: string[] }
   | { driver: 'manual'; instructions?: string }
   // Priced per job: the operator raises a Stripe invoice (POST /admin/invoice)
