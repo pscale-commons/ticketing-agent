@@ -114,3 +114,21 @@ test('the config takes shore_ledger as a block name', () => {
   const cfg = loadConfig(file);
   assert.equal(cfg.products[0]!.shore_ledger, 'ledger:shore-tickets');
 });
+
+test('the two doors: for=beach keeps the beach live, written for the beach; as= names one column of a thing', async () => {
+  const one = setup();
+  await pay(one.app, one.driver, { buyer_agent_id: 'ana', for: 'beach' }, 100);
+  const b = one.mcp.calls.find((c) => c.name === 'bsp' && c.args.append)!.args.content as Record<string, string>;
+  assert.match(b._, /^IN — £1 · from ana · for the beach · held by ana · until /);
+  assert.equal(b['4'], 'the beach');
+  const two = setup();
+  await pay(two.app, two.driver, { buyer_agent_id: 'ana', for: 'coil', as: 'players' }, 500);
+  const p = two.mcp.calls.find((c) => c.name === 'bsp' && c.args.append)!.args.content as Record<string, string>;
+  assert.match(p._, /^IN — £5 · from ana · for coil · players · held by ana · until /);
+  const html = await (await two.app.request('/share/ticket?held_by=ana&for=coil&as=makers')).text();
+  assert.match(html, /<input type="hidden" name="as" value="makers" \/>/);
+  for (const body of [{ buyer_agent_id: 'ana', for: 'beach', as: 'makers' }, { buyer_agent_id: 'ana', for: 'coil', as: 'cooks' }]) {
+    const res = await two.app.request('/share/ticket', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(res.status, 400);
+  }
+});
