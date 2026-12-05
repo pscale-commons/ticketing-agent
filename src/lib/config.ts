@@ -11,7 +11,11 @@ const rateLimitSchema = z.object({
 });
 
 const priceSchema = z.discriminatedUnion('driver', [
-  z.object({ driver: z.literal('stripe'), stripe_price_id: z.string().min(1) }),
+  z.object({
+    driver: z.literal('stripe'),
+    stripe_price_id: z.string().min(1).optional(),
+    terms: z.string().url().regex(/^https:\/\//, 'terms is an https address').optional(),
+  }),
   z.object({ driver: z.literal('gift'), gifters: z.array(z.string().min(1)).min(1) }),
   z.object({ driver: z.literal('manual'), instructions: z.string().optional() }),
   z.object({
@@ -67,6 +71,11 @@ export function loadConfig(path: string): AgentConfig {
   for (const p of parsed.data.products) {
     if (ids.has(p.id)) throw new Error(`Duplicate product id: ${p.id}`);
     ids.add(p.id);
+    // a Stripe price is fixed in Stripe or read from the law, one of the two; the law's is written at the shore
+    if (p.price.driver === 'stripe') {
+      if (!p.price.stripe_price_id === !p.price.terms) throw new Error(`Invalid config at ${path}: product ${p.id} names stripe_price_id or terms, one of them`);
+      if (p.price.terms && !p.shore_ledger) throw new Error(`Invalid config at ${path}: product ${p.id} is priced by the law and needs a shore_ledger`);
+    }
   }
-  return parsed.data;
+  return parsed.data as AgentConfig;
 }

@@ -132,7 +132,15 @@ products:
                                    # players or bringers) and ?from=
     price:
       driver: stripe
-      stripe_price_id: price_XXX   # a custom_unit_amount price lets the buyer choose the sum
+      terms: https://example.com/api/engine   # THE LAW'S PRICE: no Stripe price at all — each ticket
+                                   # is charged what the thing's own law offers ('ticket: 30 days ·
+                                   # £3 · opens a seat'), read from the beach's engine at checkout
+                                   # (?thing=<for>; the beach's contributions for for=beach, its own
+                                   # prices for anything), and for the while it names. Sold only where
+                                   # the law names this product's address as its machine; a law that
+                                   # says 'test' takes no money. A law that opens a seat has its holder
+                                   # written on seats:<thing>, a list only this machine writes. Or
+                                   # stripe_price_id, as above, for one fixed price; never both.
     # …face, title, description as above
 
   - id: consultancy                # priced per job — see "Invoice" below
@@ -181,7 +189,7 @@ verifier:
 
 ### Stripe
 
-`product.price.driver: stripe` with `stripe_price_id`. Buyer hits POST `/buy/:product_id` with their `agent_id`; we create a Checkout Session with metadata that round-trips the purchase id and redirect them. Stripe's `checkout.session.completed` webhook signature-verifies, looks up the purchase, runs the authoritative rate-limit check, derives the per-grain passphrase from `TICKET_AGENT_SECRET`, and calls `pscale_grain_reach` on the buyer's agent_id. The grain lands; the row is marked `paid`.
+`product.price.driver: stripe` with `stripe_price_id` (one fixed Stripe price) or `terms` (the law's price: the amount the thing's law offers, checked against it and charged as a one-off price; see the ticket product above). Buyer hits POST `/buy/:product_id` with their `agent_id`; we create a Checkout Session with metadata that round-trips the purchase id and redirect them. Stripe's `checkout.session.completed` webhook signature-verifies, looks up the purchase, runs the authoritative rate-limit check, derives the per-grain passphrase from `TICKET_AGENT_SECRET`, and calls `pscale_grain_reach` on the buyer's agent_id. The grain lands; the row is marked `paid`.
 
 A recurring price makes the checkout a **subscription**: the first period is issued as above, and each later period arrives as `invoice.paid` (`subscription_cycle`) and re-reaches the same grain with a fresh expiry. Give the product a `duration_days` a few days past the billing period so a retried card never lapses a ticket. The webhook endpoint must listen for `checkout.session.completed` **and** `invoice.paid` — and, for a product that offers a bank transfer, `checkout.session.async_payment_succeeded` (a transfer completes the checkout unpaid and pays when the money lands). Until Stripe has switched bank transfers on for the account, such a product's checkout falls back to card.
 

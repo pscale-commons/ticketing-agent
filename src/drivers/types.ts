@@ -17,6 +17,9 @@ export type CreateCheckoutInput = {
   success_url: string;
   cancel_url: string;
   email?: string; // the payer, as a Stripe customer — what a bank transfer needs
+  // THE LAW'S PRICE (a product priced by terms): the amount, in the currency's
+  // smallest unit, and what the checkout calls it, as the thing's law says them
+  priced?: { amount: number; currency: string; name: string };
 };
 
 export type CreateCheckoutResult = {

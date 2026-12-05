@@ -22,6 +22,7 @@ import type { PurchaseRow } from '../lib/db.js';
 import * as rateLimit from '../lib/rate-limit.js';
 import { verifyGift } from '../drivers/gift.js';
 import { issueGrain } from '../lib/issuance.js';
+import { readTerms, soldHere, type Priced } from '../lib/terms.js';
 
 const AGENT_ID_RE = /^[a-zA-Z0-9_:.\-]{2,128}$/;
 // What a shore ticket is for, and who gives it (the block financial-engine 1.12):
@@ -227,7 +228,25 @@ function nameCheckScript(beach: string): string {
 </script>`;
 }
 
-function renderBuyForm(product: Product, beach: string, prefill: { holder?: string } & ShoreTerms = {}): string {
+// THE LAW'S PRICE on the form: what the ticket is for, its while and what it opens, as the thing's law says them,
+// each amount the law offers to choose from (the one the link asked for chosen, else the law's first), and where
+// the buyer came from, to go back to once paid
+type PricedForm = { priced: Priced; forWhat: string; amount: number; back?: string };
+const OPENS_WORDS = { live: 'its pages and live play, while it lasts', seat: 'a seat: your name on its list of seats', colour: 'a colour\'s key: its keeper lets you in' } as const;
+function pricedBlock(f: PricedForm): string {
+  const what = f.forWhat === 'beach' ? 'keeping the beach live' : f.forWhat === 'anything' ? 'anything' : f.forWhat;
+  const pounds = (p: number) => '£' + (p / 100).toFixed(p % 100 ? 2 : 0);
+  return `<div class="meta"><dl>
+      <dt>for</dt><dd>${escapeHtml(what)}</dd>
+      <dt>while</dt><dd>${f.forWhat === 'beach' ? 'a month' : f.priced.days + ' days'}</dd>
+      ${f.forWhat === 'beach' || f.forWhat === 'anything' ? '' : `<dt>opens</dt><dd>${escapeHtml(OPENS_WORDS[f.priced.opens.kind])}</dd>`}
+    </dl></div>
+    <fieldset class="amounts"><legend>The price its law names</legend>${f.priced.amounts.map((p) =>
+      `<label class="amt"><input type="radio" name="amount" value="${p}"${p === f.amount ? ' checked' : ''} /> ${pounds(p)}</label>`).join('')}</fieldset>
+    ${f.back ? `<input type="hidden" name="back" value="${escapeHtml(f.back)}" />` : ''}`;
+}
+
+function renderBuyForm(product: Product, beach: string, prefill: { holder?: string } & ShoreTerms = {}, priced?: PricedForm): string {
   const copy = buyFormCopy(product);
   const holder = prefill.holder && AGENT_ID_RE.test(prefill.holder) ? prefill.holder : '';
   const shore = product.shore_ledger
@@ -254,13 +273,17 @@ function renderBuyForm(product: Product, beach: string, prefill: { holder?: stri
     .intro { background: #fff8e1; border-left: 3px solid #d4a017; padding: 0.75rem 1rem; margin: 1rem 0; font-size: 0.9rem; }
     a { color: #555; }
     code { background: #f0f0f0; padding: 0.1rem 0.3rem; border-radius: 3px; }
+    fieldset.amounts { border: 0; padding: 0; margin: 1rem 0 0; }
+    fieldset.amounts legend { font-size: 0.9rem; color: #555; margin-bottom: 0.25rem; }
+    label.amt { display: inline-flex; gap: 0.35rem; align-items: center; margin: 0 1rem 0 0; font-size: 1rem; color: #111; }
+    label.amt input { width: auto; }
   </style>
 </head>
 <body>
   <p><a href="/">&larr; back to catalogue</a></p>
   <h1>${escapeHtml(product.title ?? product.id)}</h1>
   <p>${escapeHtml(product.description)}</p>
-  ${forCharacter(product) ? '' : `<div class="meta">
+  ${priced ? '' : forCharacter(product) ? '' : `<div class="meta">
     <dl>
       <dt>face</dt><dd>${escapeHtml(product.face)}</dd>
       <dt>scope</dt><dd>${escapeHtml(product.scope)}</dd>
@@ -277,6 +300,7 @@ function renderBuyForm(product: Product, beach: string, prefill: { holder?: stri
       : 'Your handle on the beach — exactly as it stands, capitals and all. The ticket goes to that name.'}</label>
     <input id="buyer_agent_id" name="buyer_agent_id" type="text" required pattern="[a-zA-Z0-9_:.\\-]{2,128}" placeholder="e.g. brisa" autocapitalize="none" autocorrect="off" spellcheck="false"${holder ? ` value="${escapeHtml(holder)}"` : ''} />
     ${shore}
+    ${priced ? pricedBlock(priced) : ''}
     <p id="near" class="near" hidden></p>
     ${product.bank_transfer ? emailField() : ''}
     <button type="submit">${escapeHtml(copy.submit)}</button>
@@ -347,7 +371,7 @@ function renderStatus(title: string, message: string, productId: string): string
 export function purchaseRoutes(ctx: AppContext): Hono {
   const app = new Hono();
 
-  app.get('/:door{share|buy}/:id', (c) => {
+  app.get('/:door{share|buy}/:id', async (c) => {
     const product = findProduct(ctx, c.req.param('id'));
     if (!product) return c.json({ error: 'unknown_product' }, 404);
     if (c.req.header('accept')?.includes('application/json')) {
@@ -361,13 +385,20 @@ export function purchaseRoutes(ctx: AppContext): Hono {
         description: product.description,
         ...(product.title ? { title: product.title } : {}),
         driver: product.price.driver,
+        ...(product.price.driver === 'stripe' && product.price.terms ? { priced_by: product.price.terms } : {}),
       });
     }
     // a shore ticket's link names its holder, what it is for and who gives it (/ticket on the beach's site)
     const terms = product.shore_ledger ? shoreTermsOf({ for: c.req.query('for'), from: c.req.query('from'), as: c.req.query('as') }) : {};
-    return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH, {
-      holder: c.req.query('held_by') ?? '', ...(terms === 'invalid' ? {} : terms),
-    }));
+    const prefill = { holder: c.req.query('held_by') ?? '', ...(terms === 'invalid' ? {} : terms) };
+    // THE LAW'S PRICE: the form offers what the thing's law offers, read now; a thing its law does not sell here, none
+    if (product.price.driver === 'stripe' && product.price.terms) {
+      if (terms === 'invalid') return c.html(renderStatus('Not a ticket', 'The link names no thing this machine knows how to read.', product.id), 400);
+      const sale = await lawsSale(ctx, product, product.price.terms, terms.for ?? 'anything', c.req.query('amount'), c.req.query('back'), false);
+      if ('error' in sale) return c.html(renderStatus('Not sold here', sale.note, product.id), sale.status);
+      return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH, prefill, sale.form));
+    }
+    return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH, prefill));
   });
 
   app.post('/:door{share|buy}/:id', async (c) => {
@@ -403,13 +434,23 @@ export function purchaseRoutes(ctx: AppContext): Hono {
     // A shore ticket keeps what it is for and who gives it with the purchase, for its line at the shore
     const terms = product.shore_ledger ? shoreTermsOf(body) : {};
     if (terms === 'invalid') return c.json({ error: 'invalid_shore_terms', note: 'for is a thing\'s name, beach or anything; from is a handle; as is makers, players or bringers' }, 400);
-    const notes = product.shore_ledger ? JSON.stringify({ shore: terms }) : undefined;
+    let notes = product.shore_ledger ? JSON.stringify({ shore: terms }) : undefined;
 
     switch (product.price.driver) {
       case 'stripe': {
         const email = typeof body.email === 'string' ? body.email.trim() : '';
         if (email && !EMAIL_RE.test(email)) return c.json({ error: 'invalid_email' }, 400);
         if (product.bank_transfer && !email && !isJson) return c.html(renderEmailStep(product, buyer_agent_id));
+        // THE LAW'S PRICE: the amount is one the thing's law offers, read now, and the while and what it opens are
+        // the law's, kept with the purchase for the grain, the line at the shore and a seat
+        if (product.price.terms) {
+          const sale = await lawsSale(ctx, product, product.price.terms, terms.for ?? 'anything', body.amount, body.back);
+          if ('error' in sale) return c.json({ error: sale.error, note: sale.note, ...(sale.allowed ? { allowed: sale.allowed } : {}) }, sale.status);
+          const { priced, amount, back } = sale.form;
+          notes = JSON.stringify({ shore: terms, priced: { amount, days: priced.days, opens: priced.opens } });
+          return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined, notes,
+            { amount, currency: 'gbp', name: priced.name }, back);
+        }
         return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined, notes);
       }
       case 'gift':   return handleGift(ctx, c, product, buyer_agent_id, body);
@@ -443,6 +484,38 @@ export function purchaseRoutes(ctx: AppContext): Hono {
   return app;
 }
 
+// ── the law's sale ─────────────────────────────────────────────────────
+// What a thing's law offers, read from the beach's engine now: refused where the law sells no ticket, where it
+// names another machine (or 'test', which takes no money), or where the amount asked is not one it offers. The
+// way back is kept only where it is on the engine's own site.
+type Sale =
+  | { form: PricedForm }
+  | { error: string; note: string; status: 400 | 404 | 409 | 502; allowed?: number[] };
+async function lawsSale(ctx: AppContext, product: Product, termsUrl: string, forWhat: string, amountAsked: unknown, backAsked: unknown, strict = true): Promise<Sale> {
+  const priced = await readTerms(termsUrl, forWhat);
+  if ('error' in priced) return { error: priced.error, note: priced.note, status: priced.error === 'no_ticket' ? 404 : 502 };
+  if (!soldHere(priced.machine, ctx.env.PUBLIC_URL, product.id)) {
+    return { error: 'not_sold_here', note: priced.machine === 'test'
+      ? 'Its law takes no money yet: tickets for it are a test, written at the beach and never charged.'
+      : 'Its law names another ticket machine.', status: 409 };
+  }
+  const raw = typeof amountAsked === 'string' || typeof amountAsked === 'number' ? String(amountAsked).trim() : '';
+  const asked = raw === '' ? priced.amounts[0]! : Number(raw);
+  // the form offers every amount the law names, the one asked for chosen where it is one of them
+  const amount = strict || priced.amounts.includes(asked) ? asked : priced.amounts[0]!;
+  if (!priced.amounts.includes(amount)) {
+    return { error: 'invalid_amount', note: 'the amount is in pence, and one its law offers', status: 400, allowed: priced.amounts };
+  }
+  let back: string | undefined;
+  if (typeof backAsked === 'string' && backAsked) {
+    try {
+      const u = new URL(backAsked), site = new URL(termsUrl);
+      if (u.protocol === 'https:' && u.origin === site.origin) back = u.toString();
+    } catch { /* no way back: the machine's own page */ }
+  }
+  return { form: { priced, forWhat, amount, ...(back ? { back } : {}) } };
+}
+
 function bareId(prefixed: string): string {
   return prefixed.startsWith('agent:') ? prefixed.slice('agent:'.length) : prefixed;
 }
@@ -457,6 +530,8 @@ async function handleStripe(
   isJson: boolean,
   email?: string,
   notes?: string,
+  priced?: { amount: number; currency: string; name: string },
+  back?: string,
 ): Promise<Response> {
   if (product.price.driver !== 'stripe') throw new Error('handleStripe called with wrong driver');
   if (!ctx.stripeDriver) {
@@ -475,7 +550,8 @@ async function handleStripe(
       product,
       buyer_agent_id,
       ...(email ? { email } : {}),
-      success_url: `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}/success?purchase=${purchase_id}`,
+      ...(priced ? { priced } : {}),
+      success_url: back ?? `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}/success?purchase=${purchase_id}`,
       cancel_url: `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}/cancel?purchase=${purchase_id}`,
     });
     driver_ref = result.driver_ref;
