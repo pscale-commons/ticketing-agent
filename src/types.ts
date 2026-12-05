@@ -45,6 +45,14 @@ export interface Product {
   // character at a world's tables — a seat — whose form asks for the
   // character, looks for it at the tables, and keeps the machinery out of sight.
   buyer?: 'handle' | 'character';
+  // THE SHORE (the beach's financial engine, the block financial-engine 1.1 and
+  // 1.12): each payment for this product also lands as one line in this ledger,
+  // an ordinary block only this machine writes, latched as list_block is:
+  // 'IN — £<amount> · from <giver> · for <thing or anything> · held by <handle> ·
+  // until <date>'. The link that brings a buyer may say what the ticket is for
+  // (?for=) and who gives it (?from=); the holder is the handle the ticket goes
+  // to. The grain stays the payway ticket; the line is the money at the shore.
+  shore_ledger?: string;
   // Offer a bank transfer beside the card: Stripe gives each payer a virtual
   // account of its own and matches the money when it lands, so the operator's
   // own bank details are never shown. Needs the payer's email before checkout;

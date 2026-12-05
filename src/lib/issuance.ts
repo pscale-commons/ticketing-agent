@@ -43,7 +43,7 @@ export type IssueInput = {
 };
 
 export type IssueResult =
-  | { ok: true; pair_id: string; issuer_side: '1' | '2'; envelope: string; registered?: string }
+  | { ok: true; pair_id: string; issuer_side: '1' | '2'; envelope: string; registered?: string; shore?: string }
   | { ok: false; reason: string };
 
 export async function issueGrain(input: IssueInput): Promise<IssueResult> {
@@ -101,7 +101,10 @@ export async function issueGrain(input: IssueInput): Promise<IssueResult> {
     const registered = product.register_buyer
       ? await registerBuyer(ctx, product, buyer_bare, input.line, now, purchase.id, input.amount_cents ?? purchase.amount_cents ?? undefined)
       : undefined;
-    return { ok: true, pair_id: grain.pair_id, issuer_side: grain.issuer_side, envelope, ...(registered ? { registered } : {}) };
+    const shore = product.shore_ledger
+      ? await writeShoreLine(ctx, product, purchase, buyer_bare, input.amount_cents ?? purchase.amount_cents ?? 0, now)
+      : undefined;
+    return { ok: true, pair_id: grain.pair_id, issuer_side: grain.issuer_side, envelope, ...(registered ? { registered } : {}), ...(shore ? { shore } : {}) };
   } catch (err) {
     ctx.db
       .prepare("UPDATE purchases SET status = 'failed', notes = ? WHERE id = ?")
@@ -230,22 +233,60 @@ async function appendToList(
   purchase_id: string,
   buyer: string,
 ): Promise<string | undefined> {
+  return appendUnderOwnKey(ctx, product, block, { _: declaration },
+    `${product.title ?? product.id} — each entry below is one, in the order they arrived: the name it was bought for, the date, and a line of the buyer's own if they left one; never the amount. Written by the ticket machine alone, under its own key.`,
+    purchase_id, buyer, 'buyer written onto the list', 'list entry FAILED — ticket stands; write it by hand');
+}
+async function appendUnderOwnKey(
+  ctx: AppContext,
+  product: Product,
+  block: string,
+  entry: Record<string, string>,
+  founding: string,
+  purchase_id: string,
+  buyer: string,
+  said: string,
+  failed: string,
+): Promise<string | undefined> {
   const beach = ctx.config.agent.beach ?? 'https://beach.happyseaurchin.com';
   const key = deriveCollectivePassphrase(ctx.env.TICKET_AGENT_SECRET, block, 'entry');
   try {
-    await ctx.mcp.callTool('bsp', {
-      agent_id: beach, block, new_lock: key,
-      content: { _: `${product.title ?? product.id} — each entry below is one, in the order they arrived: the name it was bought for, the date, and a line of the buyer's own if they left one; never the amount. Written by the ticket machine alone, under its own key.` },
-    }).catch(() => '');
-    const text = await ctx.mcp.callTool('bsp', { agent_id: beach, block, append: true, content: { _: declaration }, secret: key });
+    await ctx.mcp.callTool('bsp', { agent_id: beach, block, new_lock: key, content: { _: founding } }).catch(() => '');
+    const text = await ctx.mcp.callTool('bsp', { agent_id: beach, block, append: true, content: entry, secret: key });
     const m = /→\s*([0-9.]+)/.exec(text);
     if (!m) throw new Error(text.slice(0, 200));
-    ctx.log.info({ purchase_id, product_id: product.id, buyer, address: `${block}:${m[1]}` }, 'buyer written onto the list');
+    ctx.log.info({ purchase_id, product_id: product.id, buyer, address: `${block}:${m[1]}` }, said);
     return `${block}:${m[1]}`;
   } catch (err) {
-    ctx.log.error({ purchase_id, product_id: product.id, buyer, err: (err as Error).message }, 'list entry FAILED — ticket stands; write it by hand');
+    ctx.log.error({ purchase_id, product_id: product.id, buyer, err: (err as Error).message }, failed);
     return undefined;
   }
+}
+
+// THE LINE AT THE SHORE (the beach's financial engine, the block financial-engine
+// 1.1 and 1.12): the payment as one IN line in the product's shore_ledger, its
+// amount as Stripe took it, what it is for and who gave it as the link said
+// (kept with the purchase), the holder the handle the ticket went to, and the
+// day its while ends. The engine reads it to open what runs for the holder and
+// shares it by the weightings; nothing here holds a balance for anyone.
+async function writeShoreLine(
+  ctx: AppContext,
+  product: Product,
+  purchase: PurchaseRow,
+  holder: string,
+  amount_cents: number,
+  now: Date,
+): Promise<string | undefined> {
+  let terms: { for?: string; from?: string } = {};
+  try { const n = JSON.parse(purchase.notes ?? '{}') as { shore?: { for?: string; from?: string } }; if (n && n.shore) terms = n.shore; } catch { /* a note that is not ours */ }
+  const forWhat = terms.for && /^[a-z0-9][a-z0-9-]{0,63}$/.test(terms.for) ? terms.for : 'anything';
+  const from = terms.from && /^[A-Za-z0-9_-]{1,32}$/.test(terms.from) ? terms.from : holder;
+  const pounds = (amount_cents / 100).toFixed(amount_cents % 100 ? 2 : 0);
+  const until = ticketExpiry(now, product.duration_days).slice(0, 10);
+  const line = `IN — £${pounds} · from ${from} · for ${forWhat} · held by ${holder} · until ${until}`;
+  return appendUnderOwnKey(ctx, product, product.shore_ledger!, { _: line, '1': from, '3': now.toISOString(), '4': forWhat, '5': pounds, '6': holder },
+    `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <thing or anything> · held by <handle> · until <date>'.`,
+    purchase.id, holder, 'line written at the shore', 'shore line FAILED — ticket stands; write the IN line by hand');
 }
 
 // The place-value of a sum's first digit, in whole pounds: £50 → 1, £500 → 2,

@@ -76,6 +76,22 @@ products:
         Operator will confirm receipt within 1 business day.
     description: "Designer access for one year (bank transfer)"
 
+  # ── The one ticket (a beach's financial engine): the beach for a while, its
+  # payment also written as one IN line at the shore, in a ledger only this
+  # machine writes. The beach's site links here with ?held_by=, ?for= and ?from=;
+  # a Stripe price with a customer-chosen amount lets the buyer pick the sum. ──
+  - id: ticket
+    title: "A ticket for the beach"
+    sed: sed:beach-tickets
+    face: character
+    scope: beach:example
+    duration_days: 30
+    shore_ledger: ledger:shore-tickets
+    price:
+      driver: stripe
+      stripe_price_id: price_REPLACE_ME_custom_amount
+    description: "The beach for a month: everything live while it lasts, the money following where your time goes."
+
 verifier:
   # Collectives this agent's verifier worker watches. If omitted,
   # defaults to the union of products[].sed.

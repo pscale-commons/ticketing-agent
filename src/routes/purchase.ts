@@ -24,6 +24,19 @@ import { verifyGift } from '../drivers/gift.js';
 import { issueGrain } from '../lib/issuance.js';
 
 const AGENT_ID_RE = /^[a-zA-Z0-9_:.\-]{2,128}$/;
+// What a shore ticket is for, and who gives it (the block financial-engine 1.12):
+// a thing's name or 'anything', and a handle
+const FOR_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const HANDLE_RE = /^[A-Za-z0-9_-]{1,32}$/;
+export type ShoreTerms = { for?: string; from?: string };
+function shoreTermsOf(v: { for?: unknown; from?: unknown }): ShoreTerms | 'invalid' {
+  const out: ShoreTerms = {};
+  const f = typeof v.for === 'string' ? v.for.trim().toLowerCase() : '';
+  const g = typeof v.from === 'string' ? v.from.trim() : '';
+  if (f) { if (!FOR_RE.test(f)) return 'invalid'; out.for = f; }
+  if (g) { if (!HANDLE_RE.test(g)) return 'invalid'; out.from = g; }
+  return out;
+}
 
 // A product's address is /share/<id>: the beach shares, it does not sell (David,
 // 2026-10-04: "the language throughout is not buy and sell, but sharing"). Every
@@ -211,8 +224,13 @@ function nameCheckScript(beach: string): string {
 </script>`;
 }
 
-function renderBuyForm(product: Product, beach: string): string {
+function renderBuyForm(product: Product, beach: string, prefill: { holder?: string } & ShoreTerms = {}): string {
   const copy = buyFormCopy(product);
+  const holder = prefill.holder && AGENT_ID_RE.test(prefill.holder) ? prefill.holder : '';
+  const shore = product.shore_ledger
+    ? (prefill.for ? `<input type="hidden" name="for" value="${escapeHtml(prefill.for)}" />` : '') +
+      (prefill.from ? `<input type="hidden" name="from" value="${escapeHtml(prefill.from)}" />` : '')
+    : '';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -253,7 +271,8 @@ function renderBuyForm(product: Product, beach: string): string {
     <label for="buyer_agent_id">${forCharacter(product)
       ? "Your character's name — exactly as it stands at the table, capitals and all. The seat goes to that character."
       : 'Your handle on the beach — exactly as it stands, capitals and all. The ticket goes to that name.'}</label>
-    <input id="buyer_agent_id" name="buyer_agent_id" type="text" required pattern="[a-zA-Z0-9_:.\\-]{2,128}" placeholder="e.g. brisa" autocapitalize="none" autocorrect="off" spellcheck="false" />
+    <input id="buyer_agent_id" name="buyer_agent_id" type="text" required pattern="[a-zA-Z0-9_:.\\-]{2,128}" placeholder="e.g. brisa" autocapitalize="none" autocorrect="off" spellcheck="false"${holder ? ` value="${escapeHtml(holder)}"` : ''} />
+    ${shore}
     <p id="near" class="near" hidden></p>
     ${product.bank_transfer ? emailField() : ''}
     <button type="submit">${escapeHtml(copy.submit)}</button>
@@ -340,7 +359,11 @@ export function purchaseRoutes(ctx: AppContext): Hono {
         driver: product.price.driver,
       });
     }
-    return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH));
+    // a shore ticket's link names its holder, what it is for and who gives it (/ticket on the beach's site)
+    const terms = product.shore_ledger ? shoreTermsOf({ for: c.req.query('for'), from: c.req.query('from') }) : {};
+    return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH, {
+      holder: c.req.query('held_by') ?? '', ...(terms === 'invalid' ? {} : terms),
+    }));
   });
 
   app.post('/:door{share|buy}/:id', async (c) => {
@@ -373,12 +396,17 @@ export function purchaseRoutes(ctx: AppContext): Hono {
       return c.json({ error: 'rate_limited', reason: decision.reason }, 429);
     }
 
+    // A shore ticket keeps what it is for and who gives it with the purchase, for its line at the shore
+    const terms = product.shore_ledger ? shoreTermsOf(body) : {};
+    if (terms === 'invalid') return c.json({ error: 'invalid_shore_terms', note: 'for is a thing\'s name or anything; from is a handle' }, 400);
+    const notes = product.shore_ledger ? JSON.stringify({ shore: terms }) : undefined;
+
     switch (product.price.driver) {
       case 'stripe': {
         const email = typeof body.email === 'string' ? body.email.trim() : '';
         if (email && !EMAIL_RE.test(email)) return c.json({ error: 'invalid_email' }, 400);
         if (product.bank_transfer && !email && !isJson) return c.html(renderEmailStep(product, buyer_agent_id));
-        return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined);
+        return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined, notes);
       }
       case 'gift':   return handleGift(ctx, c, product, buyer_agent_id, body);
       case 'manual': return handleManual(ctx, c, product, buyer_agent_id);
@@ -424,6 +452,7 @@ async function handleStripe(
   buyer_agent_id: string,
   isJson: boolean,
   email?: string,
+  notes?: string,
 ): Promise<Response> {
   if (product.price.driver !== 'stripe') throw new Error('handleStripe called with wrong driver');
   if (!ctx.stripeDriver) {
@@ -454,10 +483,10 @@ async function handleStripe(
 
   ctx.db
     .prepare(
-      `INSERT INTO purchases (id, product_id, buyer_agent_id, status, driver, driver_ref, created_at)
-       VALUES (?, ?, ?, 'pending', 'stripe', ?, ?)`,
+      `INSERT INTO purchases (id, product_id, buyer_agent_id, status, driver, driver_ref, created_at, notes)
+       VALUES (?, ?, ?, 'pending', 'stripe', ?, ?, ?)`,
     )
-    .run(purchase_id, product.id, buyer_agent_id, driver_ref, created_at);
+    .run(purchase_id, product.id, buyer_agent_id, driver_ref, created_at, notes ?? null);
 
   ctx.log.info(
     { purchase_id, product_id: product.id, buyer_agent_id, driver_ref },
