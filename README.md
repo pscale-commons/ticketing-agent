@@ -125,9 +125,11 @@ products:
     scope: beach:example           # a season pass: every payway-gated collective on that beach
     duration_days: 30
     shore_ledger: ledger:shore-tickets  # on payment, also append 'IN — £<amount> · from <giver> ·
-                                   # for <thing or anything> · held by <handle> · until <date>'
-                                   # to this ledger, latched to this machine's own key as a
-                                   # list_block is; the link may carry ?held_by=, ?for=, ?from=
+                                   # for <thing, thing · column, the beach, or anything> · held by
+                                   # <handle> · until <date>' to this ledger, latched to this
+                                   # machine's own key as a list_block is; the link may carry
+                                   # ?held_by=, ?for= (a thing, beach or anything), ?as= (makers,
+                                   # players or bringers) and ?from=
     price:
       driver: stripe
       stripe_price_id: price_XXX   # a custom_unit_amount price lets the buyer choose the sum

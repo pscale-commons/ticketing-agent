@@ -28,13 +28,16 @@ const AGENT_ID_RE = /^[a-zA-Z0-9_:.\-]{2,128}$/;
 // a thing's name or 'anything', and a handle
 const FOR_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const HANDLE_RE = /^[A-Za-z0-9_-]{1,32}$/;
-export type ShoreTerms = { for?: string; from?: string };
-function shoreTermsOf(v: { for?: unknown; from?: unknown }): ShoreTerms | 'invalid' {
+// 'beach' is the beach itself (keeping it live, ≈) and 'anything' everything; 'as' points the money at one column
+export type ShoreTerms = { for?: string; from?: string; as?: string };
+function shoreTermsOf(v: { for?: unknown; from?: unknown; as?: unknown }): ShoreTerms | 'invalid' {
   const out: ShoreTerms = {};
   const f = typeof v.for === 'string' ? v.for.trim().toLowerCase() : '';
   const g = typeof v.from === 'string' ? v.from.trim() : '';
+  const a = typeof v.as === 'string' ? v.as.trim().toLowerCase() : '';
   if (f) { if (!FOR_RE.test(f)) return 'invalid'; out.for = f; }
   if (g) { if (!HANDLE_RE.test(g)) return 'invalid'; out.from = g; }
+  if (a) { if (!/^(makers|players|bringers)$/.test(a) || out.for === 'beach') return 'invalid'; out.as = a; }
   return out;
 }
 
@@ -229,7 +232,8 @@ function renderBuyForm(product: Product, beach: string, prefill: { holder?: stri
   const holder = prefill.holder && AGENT_ID_RE.test(prefill.holder) ? prefill.holder : '';
   const shore = product.shore_ledger
     ? (prefill.for ? `<input type="hidden" name="for" value="${escapeHtml(prefill.for)}" />` : '') +
-      (prefill.from ? `<input type="hidden" name="from" value="${escapeHtml(prefill.from)}" />` : '')
+      (prefill.from ? `<input type="hidden" name="from" value="${escapeHtml(prefill.from)}" />` : '') +
+      (prefill.as ? `<input type="hidden" name="as" value="${escapeHtml(prefill.as)}" />` : '')
     : '';
   return `<!doctype html>
 <html lang="en">
@@ -360,7 +364,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
       });
     }
     // a shore ticket's link names its holder, what it is for and who gives it (/ticket on the beach's site)
-    const terms = product.shore_ledger ? shoreTermsOf({ for: c.req.query('for'), from: c.req.query('from') }) : {};
+    const terms = product.shore_ledger ? shoreTermsOf({ for: c.req.query('for'), from: c.req.query('from'), as: c.req.query('as') }) : {};
     return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH, {
       holder: c.req.query('held_by') ?? '', ...(terms === 'invalid' ? {} : terms),
     }));
@@ -398,7 +402,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
 
     // A shore ticket keeps what it is for and who gives it with the purchase, for its line at the shore
     const terms = product.shore_ledger ? shoreTermsOf(body) : {};
-    if (terms === 'invalid') return c.json({ error: 'invalid_shore_terms', note: 'for is a thing\'s name or anything; from is a handle' }, 400);
+    if (terms === 'invalid') return c.json({ error: 'invalid_shore_terms', note: 'for is a thing\'s name, beach or anything; from is a handle; as is makers, players or bringers' }, 400);
     const notes = product.shore_ledger ? JSON.stringify({ shore: terms }) : undefined;
 
     switch (product.price.driver) {

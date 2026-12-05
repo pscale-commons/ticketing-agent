@@ -277,15 +277,18 @@ async function writeShoreLine(
   amount_cents: number,
   now: Date,
 ): Promise<string | undefined> {
-  let terms: { for?: string; from?: string } = {};
-  try { const n = JSON.parse(purchase.notes ?? '{}') as { shore?: { for?: string; from?: string } }; if (n && n.shore) terms = n.shore; } catch { /* a note that is not ours */ }
-  const forWhat = terms.for && /^[a-z0-9][a-z0-9-]{0,63}$/.test(terms.for) ? terms.for : 'anything';
+  let terms: { for?: string; from?: string; as?: string } = {};
+  try { const n = JSON.parse(purchase.notes ?? '{}') as { shore?: { for?: string; from?: string; as?: string } }; if (n && n.shore) terms = n.shore; } catch { /* a note that is not ours */ }
+  // 'beach' keeps the beach itself live (≈), written 'for the beach'; 'as' names one column of what it is for
+  const named = terms.for && /^[a-z0-9][a-z0-9-]{0,63}$/.test(terms.for) ? terms.for : 'anything';
+  const column = terms.as && /^(makers|players|bringers)$/.test(terms.as) && named !== 'beach' ? ` · ${terms.as}` : '';
+  const forWhat = named === 'beach' ? 'the beach' : named + column;
   const from = terms.from && /^[A-Za-z0-9_-]{1,32}$/.test(terms.from) ? terms.from : holder;
   const pounds = (amount_cents / 100).toFixed(amount_cents % 100 ? 2 : 0);
   const until = ticketExpiry(now, product.duration_days).slice(0, 10);
   const line = `IN — £${pounds} · from ${from} · for ${forWhat} · held by ${holder} · until ${until}`;
-  return appendUnderOwnKey(ctx, product, product.shore_ledger!, { _: line, '1': from, '3': now.toISOString(), '4': forWhat, '5': pounds, '6': holder },
-    `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <thing or anything> · held by <handle> · until <date>'.`,
+  return appendUnderOwnKey(ctx, product, product.shore_ledger!, { _: line, '1': from, '3': now.toISOString(), '4': named === 'beach' ? 'the beach' : named, '5': pounds, '6': holder },
+    `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <a thing, a thing · its column, the beach, or anything> · held by <handle> · until <date>'.`,
     purchase.id, holder, 'line written at the shore', 'shore line FAILED — ticket stands; write the IN line by hand');
 }
 
