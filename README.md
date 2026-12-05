@@ -120,6 +120,19 @@ products:
       stripe_price_id: price_XXX   # a price with custom_unit_amount (pay what you want)
     # …issuer, face, scope, duration_days, title, description as above
 
+  - id: ticket                     # the one ticket: a beach for a while, and a line at its shore
+    sed: sed:beach-tickets
+    scope: beach:example           # a season pass: every payway-gated collective on that beach
+    duration_days: 30
+    shore_ledger: ledger:shore-tickets  # on payment, also append 'IN — £<amount> · from <giver> ·
+                                   # for <thing or anything> · held by <handle> · until <date>'
+                                   # to this ledger, latched to this machine's own key as a
+                                   # list_block is; the link may carry ?held_by=, ?for=, ?from=
+    price:
+      driver: stripe
+      stripe_price_id: price_XXX   # a custom_unit_amount price lets the buyer choose the sum
+    # …face, title, description as above
+
   - id: consultancy                # priced per job — see "Invoice" below
     issuer: my-consultancy-tickets
     sed: sed:my-consultancy
