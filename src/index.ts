@@ -1,7 +1,7 @@
 import { serve } from '@hono/node-server';
 import { loadEnv } from './lib/env.js';
 import { createLogger } from './lib/log.js';
-import { loadConfig } from './lib/config.js';
+import { loadConfig, parseConfig } from './lib/config.js';
 import { openDb } from './lib/db.js';
 import { createMcpClient } from './lib/pscale.js';
 import { StripeDriver } from './drivers/stripe.js';
@@ -16,8 +16,10 @@ async function main() {
   const env = loadEnv();
   const log = createLogger(env.LOG_LEVEL);
 
-  const config = loadConfig(env.TICKET_AGENT_CONFIG);
-  log.info({ agent_id: config.agent.id, products: config.products.length }, 'config loaded');
+  const config = env.TICKET_AGENT_CONFIG_YAML
+    ? parseConfig(env.TICKET_AGENT_CONFIG_YAML, 'TICKET_AGENT_CONFIG_YAML')
+    : loadConfig(env.TICKET_AGENT_CONFIG);
+  log.info({ agent_id: config.agent.id, products: config.products.length, from: env.TICKET_AGENT_CONFIG_YAML ? 'TICKET_AGENT_CONFIG_YAML' : env.TICKET_AGENT_CONFIG }, 'config loaded');
 
   const db = openDb(env.PURCHASES_DB_PATH);
   log.info({ path: env.PURCHASES_DB_PATH }, 'db opened');

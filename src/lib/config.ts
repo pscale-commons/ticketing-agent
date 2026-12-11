@@ -61,7 +61,12 @@ const configSchema = z.object({
 });
 
 export function loadConfig(path: string): AgentConfig {
-  const raw = readFileSync(path, 'utf-8');
+  return parseConfig(readFileSync(path, 'utf-8'), path);
+}
+
+// The same config given as text (TICKET_AGENT_CONFIG_YAML), so a deploy need carry no file of its own; `path` names
+// where it came from in any error
+export function parseConfig(raw: string, path: string): AgentConfig {
   const parsed = configSchema.safeParse(parseYaml(raw));
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `  - ${i.path.join('.')}: ${i.message}`).join('\n');

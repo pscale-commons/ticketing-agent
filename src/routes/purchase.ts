@@ -22,24 +22,35 @@ import type { PurchaseRow } from '../lib/db.js';
 import * as rateLimit from '../lib/rate-limit.js';
 import { verifyGift } from '../drivers/gift.js';
 import { issueGrain } from '../lib/issuance.js';
-import { readTerms, soldHere, type Priced } from '../lib/terms.js';
+import { readTerms, soldHere, type Priced, type Use } from '../lib/terms.js';
 
 const AGENT_ID_RE = /^[a-zA-Z0-9_:.\-]{2,128}$/;
 // What a shore ticket is for, and who gives it (the block financial-engine 1.12):
 // a thing's name or 'anything', and a handle
 const FOR_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const HANDLE_RE = /^[A-Za-z0-9_-]{1,32}$/;
-// 'beach' is the beach itself (keeping it live, ≈) and 'anything' everything; 'as' points the money at one column
-export type ShoreTerms = { for?: string; from?: string; as?: string };
-function shoreTermsOf(v: { for?: unknown; from?: unknown; as?: unknown }): ShoreTerms | 'invalid' {
+const CUP_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+// 'beach' is the beach itself (keeping it live, ≈) and 'anything' everything; 'as' points the money at one column;
+// for a game, 'kind=cup' is one cup made of it and 'cup=<name>' a place in that cup (ways:tickets 2.17), each priced
+// by the engine's reading and written at the shore as the game's own gate writes it, '· a cup' or '· cup <name>'
+export type ShoreTerms = { for?: string; from?: string; as?: string; kind?: 'cup'; cup?: string };
+function shoreTermsOf(v: { for?: unknown; from?: unknown; as?: unknown; kind?: unknown; cup?: unknown }): ShoreTerms | 'invalid' {
   const out: ShoreTerms = {};
   const f = typeof v.for === 'string' ? v.for.trim().toLowerCase() : '';
   const g = typeof v.from === 'string' ? v.from.trim() : '';
   const a = typeof v.as === 'string' ? v.as.trim().toLowerCase() : '';
+  const k = typeof v.kind === 'string' ? v.kind.trim().toLowerCase() : '';
+  const cp = typeof v.cup === 'string' ? v.cup.trim().toLowerCase() : '';
   if (f) { if (!FOR_RE.test(f)) return 'invalid'; out.for = f; }
   if (g) { if (!HANDLE_RE.test(g)) return 'invalid'; out.from = g; }
   if (a) { if (!/^(makers|players|bringers)$/.test(a) || out.for === 'beach') return 'invalid'; out.as = a; }
+  const aGame = !!out.for && out.for !== 'beach' && out.for !== 'anything' && !out.as;
+  if (k) { if (k !== 'cup' || !aGame) return 'invalid'; out.kind = 'cup'; }
+  if (cp) { if (!CUP_RE.test(cp) || out.kind || !aGame) return 'invalid'; out.cup = cp; }
   return out;
+}
+function useOf(t: ShoreTerms): Use | undefined {
+  return t.kind === 'cup' ? { kind: 'cup' } : t.cup ? { kind: 'entry', cup: t.cup } : undefined;
 }
 
 // A product's address is /share/<id>: the beach shares, it does not sell (David,
@@ -232,13 +243,18 @@ function nameCheckScript(beach: string): string {
 // each amount the law offers to choose from (the one the link asked for chosen, else the law's first), and where
 // the buyer came from, to go back to once paid
 type PricedForm = { priced: Priced; forWhat: string; amount: number; back?: string };
-const OPENS_WORDS = { live: 'its pages and live play, while it lasts', seat: 'a seat: your name on its list of seats', colour: 'a colour\'s key: its keeper lets you in' } as const;
+const OPENS_WORDS = { live: 'its pages and live play, while it lasts', open: 'open play: its open games, its world and its teams, while it lasts',
+  seat: 'a seat: your name on its list of seats', colour: 'a colour\'s key: its keeper lets you in',
+  cup: 'the making of one cup of it: the cup you make names this ticket', entry: 'a place in the cup, for you and the team you play in' } as const;
 function pricedBlock(f: PricedForm): string {
-  const what = f.forWhat === 'beach' ? 'keeping the beach live' : f.forWhat === 'anything' ? 'anything' : f.forWhat;
+  const o = f.priced.opens;
+  const what = f.forWhat === 'beach' ? 'keeping the beach live' : f.forWhat === 'anything' ? 'anything'
+    : o.kind === 'cup' ? `${f.forWhat} · a cup` : o.kind === 'entry' ? `${f.forWhat} · the ${o.cup} cup` : f.forWhat;
   const pounds = (p: number) => '£' + (p / 100).toFixed(p % 100 ? 2 : 0);
+  const until = f.priced.until ? new Date(f.priced.until + 'T12:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) : '';
   return `<div class="meta"><dl>
       <dt>for</dt><dd>${escapeHtml(what)}</dd>
-      <dt>while</dt><dd>${f.forWhat === 'beach' ? 'a month' : f.priced.days + ' days'}</dd>
+      <dt>while</dt><dd>${f.forWhat === 'beach' ? 'a month' : until ? 'until ' + escapeHtml(until) + ', the day after its final' : f.priced.days + ' days'}</dd>
       ${f.forWhat === 'beach' || f.forWhat === 'anything' ? '' : `<dt>opens</dt><dd>${escapeHtml(OPENS_WORDS[f.priced.opens.kind])}</dd>`}
     </dl></div>
     <fieldset class="amounts"><legend>The price its law names</legend>${f.priced.amounts.map((p) =>
@@ -252,7 +268,9 @@ function renderBuyForm(product: Product, beach: string, prefill: { holder?: stri
   const shore = product.shore_ledger
     ? (prefill.for ? `<input type="hidden" name="for" value="${escapeHtml(prefill.for)}" />` : '') +
       (prefill.from ? `<input type="hidden" name="from" value="${escapeHtml(prefill.from)}" />` : '') +
-      (prefill.as ? `<input type="hidden" name="as" value="${escapeHtml(prefill.as)}" />` : '')
+      (prefill.as ? `<input type="hidden" name="as" value="${escapeHtml(prefill.as)}" />` : '') +
+      (prefill.kind ? `<input type="hidden" name="kind" value="${escapeHtml(prefill.kind)}" />` : '') +
+      (prefill.cup ? `<input type="hidden" name="cup" value="${escapeHtml(prefill.cup)}" />` : '')
     : '';
   return `<!doctype html>
 <html lang="en">
@@ -389,12 +407,12 @@ export function purchaseRoutes(ctx: AppContext): Hono {
       });
     }
     // a shore ticket's link names its holder, what it is for and who gives it (/ticket on the beach's site)
-    const terms = product.shore_ledger ? shoreTermsOf({ for: c.req.query('for'), from: c.req.query('from'), as: c.req.query('as') }) : {};
+    const terms = product.shore_ledger ? shoreTermsOf({ for: c.req.query('for'), from: c.req.query('from'), as: c.req.query('as'), kind: c.req.query('kind'), cup: c.req.query('cup') }) : {};
     const prefill = { holder: c.req.query('held_by') ?? '', ...(terms === 'invalid' ? {} : terms) };
     // THE LAW'S PRICE: the form offers what the thing's law offers, read now; a thing its law does not sell here, none
     if (product.price.driver === 'stripe' && product.price.terms) {
       if (terms === 'invalid') return c.html(renderStatus('Not a ticket', 'The link names no thing this machine knows how to read.', product.id), 400);
-      const sale = await lawsSale(ctx, product, product.price.terms, terms.for ?? 'anything', c.req.query('amount'), c.req.query('back'), false);
+      const sale = await lawsSale(ctx, product, product.price.terms, terms, c.req.query('amount'), c.req.query('back'), false);
       if ('error' in sale) return c.html(renderStatus('Not sold here', sale.note, product.id), sale.status);
       return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH, prefill, sale.form));
     }
@@ -433,7 +451,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
 
     // A shore ticket keeps what it is for and who gives it with the purchase, for its line at the shore
     const terms = product.shore_ledger ? shoreTermsOf(body) : {};
-    if (terms === 'invalid') return c.json({ error: 'invalid_shore_terms', note: 'for is a thing\'s name, beach or anything; from is a handle; as is makers, players or bringers' }, 400);
+    if (terms === 'invalid') return c.json({ error: 'invalid_shore_terms', note: 'for is a thing\'s name, beach or anything; from is a handle; as is makers, players or bringers; kind=cup or cup=<name> go with a game and without as' }, 400);
     let notes = product.shore_ledger ? JSON.stringify({ shore: terms }) : undefined;
 
     switch (product.price.driver) {
@@ -444,10 +462,10 @@ export function purchaseRoutes(ctx: AppContext): Hono {
         // THE LAW'S PRICE: the amount is one the thing's law offers, read now, and the while and what it opens are
         // the law's, kept with the purchase for the grain, the line at the shore and a seat
         if (product.price.terms) {
-          const sale = await lawsSale(ctx, product, product.price.terms, terms.for ?? 'anything', body.amount, body.back);
+          const sale = await lawsSale(ctx, product, product.price.terms, terms, body.amount, body.back);
           if ('error' in sale) return c.json({ error: sale.error, note: sale.note, ...(sale.allowed ? { allowed: sale.allowed } : {}) }, sale.status);
           const { priced, amount, back } = sale.form;
-          notes = JSON.stringify({ shore: terms, priced: { amount, days: priced.days, opens: priced.opens } });
+          notes = JSON.stringify({ shore: terms, priced: { amount, days: priced.days, opens: priced.opens, ...(priced.until ? { until: priced.until } : {}) } });
           return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined, notes,
             { amount, currency: 'gbp', name: priced.name }, back);
         }
@@ -491,8 +509,9 @@ export function purchaseRoutes(ctx: AppContext): Hono {
 type Sale =
   | { form: PricedForm }
   | { error: string; note: string; status: 400 | 404 | 409 | 502; allowed?: number[] };
-async function lawsSale(ctx: AppContext, product: Product, termsUrl: string, forWhat: string, amountAsked: unknown, backAsked: unknown, strict = true): Promise<Sale> {
-  const priced = await readTerms(termsUrl, forWhat);
+async function lawsSale(ctx: AppContext, product: Product, termsUrl: string, terms: ShoreTerms, amountAsked: unknown, backAsked: unknown, strict = true): Promise<Sale> {
+  const forWhat = terms.for ?? 'anything';
+  const priced = await readTerms(termsUrl, forWhat, fetch, useOf(terms));
   if ('error' in priced) return { error: priced.error, note: priced.note, status: priced.error === 'no_ticket' ? 404 : 502 };
   if (!soldHere(priced.machine, ctx.env.PUBLIC_URL, product.id)) {
     return { error: 'not_sold_here', note: priced.machine === 'test'

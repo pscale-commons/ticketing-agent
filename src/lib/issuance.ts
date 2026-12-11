@@ -30,8 +30,8 @@ export function issuerOf(ctx: AppContext, product: Product): string {
 // What a purchase keeps of its sale (purchase.notes, JSON): what the ticket is for and who gives it, and, where the
 // thing's law priced it, the law's while and what it opens. A note that is not ours reads as nothing.
 type SaleNotes = {
-  shore?: { for?: string; from?: string; as?: string };
-  priced?: { amount?: number; days?: number; opens?: { kind?: string; colour?: string } };
+  shore?: { for?: string; from?: string; as?: string; kind?: string; cup?: string };
+  priced?: { amount?: number; days?: number; opens?: { kind?: string; colour?: string; cup?: string }; until?: string };
 };
 function saleOf(purchase: PurchaseRow): SaleNotes {
   try { const n = JSON.parse(purchase.notes ?? '{}') as SaleNotes; return n && typeof n === 'object' ? n : {}; } catch { return {}; }
@@ -299,14 +299,20 @@ async function writeShoreLine(
   now: Date,
   days: number = product.duration_days,
 ): Promise<string | undefined> {
-  const terms = saleOf(purchase).shore ?? {};
+  const sale = saleOf(purchase), terms = sale.shore ?? {};
   // 'beach' keeps the beach itself live (≈), written 'for the beach'; 'as' names one column of what it is for
   const named = terms.for && /^[a-z0-9][a-z0-9-]{0,63}$/.test(terms.for) ? terms.for : 'anything';
   const column = terms.as && /^(makers|players|bringers)$/.test(terms.as) && named !== 'beach' ? ` · ${terms.as}` : '';
-  const forWhat = named === 'beach' ? 'the beach' : named + column;
+  // A GAME'S OWN TICKETS (ways:tickets 2.17), written as the game's gate writes them: one cup made of it, '· a cup', or
+  // a place in one of its cups, '· cup <name>' (the engine reads the use from the line, weigh.js parseLine)
+  const aGame = named !== 'beach' && named !== 'anything';
+  const use = !aGame ? '' : terms.kind === 'cup' ? ' · a cup' : terms.cup && /^[a-z0-9][a-z0-9-]{0,31}$/.test(terms.cup) ? ` · cup ${terms.cup}` : '';
+  const forWhat = named === 'beach' ? 'the beach' : named + use + column;
   const from = terms.from && /^[A-Za-z0-9_-]{1,32}$/.test(terms.from) ? terms.from : holder;
   const pounds = (amount_cents / 100).toFixed(amount_cents % 100 ? 2 : 0);
-  const until = ticketExpiry(now, days).slice(0, 10);
+  // an entry runs until the day after its cup's final, as the cup's page holds it; anything else for its days
+  const until = use.startsWith(' · cup ') && sale.priced?.until && /^\d{4}-\d\d-\d\d$/.test(sale.priced.until)
+    ? sale.priced.until : ticketExpiry(now, days).slice(0, 10);
   const line = `IN — £${pounds} · from ${from} · for ${forWhat} · held by ${holder} · until ${until}`;
   return appendUnderOwnKey(ctx, product, product.shore_ledger!, { _: line, '1': from, '3': now.toISOString(), '4': named === 'beach' ? 'the beach' : named, '5': pounds, '6': holder },
     `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <a thing, a thing · its column, the beach, or anything> · held by <handle> · until <date>'.`,

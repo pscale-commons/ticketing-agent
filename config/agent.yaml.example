@@ -81,7 +81,9 @@ products:
   # only this machine writes. The beach's site links here with ?held_by=, ?for=,
   # ?as=, ?from= and ?amount= (pence); the price and the while are the law's,
   # read from the beach's engine at checkout (terms), never from the link, and
-  # sold only where the law names this product's address as its machine. ──
+  # sold only where the law names this product's address as its machine. A game's
+  # link may add ?kind=cup (one cup of it) or ?cup=<name> (a place in that cup),
+  # each priced as the engine reads it (thing.cup, thing.entry). ──
   - id: ticket
     title: "A ticket for the beach"
     sed: sed:beach-tickets

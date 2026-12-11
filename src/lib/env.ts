@@ -3,6 +3,9 @@ import { z } from 'zod';
 const envSchema = z.object({
   TICKET_AGENT_SECRET: z.string().min(1, 'TICKET_AGENT_SECRET is required'),
   TICKET_AGENT_CONFIG: z.string().default('./config/agent.yaml'),
+  // the config itself, as YAML, for a host whose deploys carry no local file (a Railway variable, say); where it is
+  // set it is read instead of the file TICKET_AGENT_CONFIG names
+  TICKET_AGENT_CONFIG_YAML: z.string().optional(),
   STRIPE_SECRET_KEY: z.string().optional(),
   STRIPE_WEBHOOK_SECRET: z.string().optional(),
   ADMIN_TOKEN: z.string().min(1, 'ADMIN_TOKEN is required'),
