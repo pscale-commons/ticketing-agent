@@ -180,3 +180,42 @@ it's easy to violate without realising.
 - `sed:` payway config at `block['9']` numbered fields; registrants nest in a digit-trie; registration node is `{_: declaration, 1: grain-ref}` (Candidate A).
 - `[ticket-revoked]`: PUBLIC write (`gray:false`) at `<issuer-side>.1`, `pscale_attention=-1` (grain sides sit at the floor). Works on a one-sided grain.
 - `pscale_register` auto-creates the collective (no `pscale_create_collective`); ack is `Registered at sed:<coll>:<pos> on <beach>`.
+
+## 10. The beach's one ticket, real (December 2026)
+
+The beach's own pages (happyseaurchin.com `/ticket`, every game's ticket gate) sell through one product, `ticket`,
+priced by the thing's law as the engine reads it (`price.terms` → `https://happyseaurchin.com/api/engine`), each payment
+also written as one IN line at `ledger:shore-tickets` (README, "The one ticket"). It is real once three things stand,
+in this order:
+
+1. **The machine runs it.** The deployed config names the product, beside whatever else the operator sells:
+
+   ```yaml
+     - id: ticket
+       title: "A ticket on the beach"
+       sed: sed:beach-tickets
+       face: character
+       scope: beach:beach.happyseaurchin.com
+       duration_days: 30
+       shore_ledger: ledger:shore-tickets
+       price:
+         driver: stripe
+         terms: https://happyseaurchin.com/api/engine
+       description: "Whatever a thing's own law offers: a game's open play, one cup of it or a place in a cup, keeping the beach live, or a thing's pages, for the while its law names."
+   ```
+
+   Deploy the current `main` with it (the config as a file, or whole in `TICKET_AGENT_CONFIG_YAML`). Check:
+   `GET /share/ticket?for=football` answers 409 "takes no money yet" while the law still says `test` — the product
+   stands and reads the law.
+2. **The law names the machine.** `function:financial-engine` 5 says `· https://<machine>/share/ticket` where it said
+   `· test` (the beach's terms, read by the engine on every call; no deploy).
+3. **The keeper turns the dial.** `till:happyseaurchin` 3 says `money: real`. From that moment the engine stops
+   reading the open test ledger, every gated game sends its players to `/ticket`, and `/ticket` sends them here.
+   Turning it back to `money: test` stops real sales at once.
+
+No new Stripe price is needed: the law's price is charged as a one-off `price_data` line with an inline product, and
+the webhook endpoint already in place carries `checkout.session.completed`. A restricted key needs Checkout Sessions
+write, as the other products already do, and may need Products write for that inline product: the first check after
+the dial turns says which. POST `/share/ticket` with `{"buyer_agent_id": "<keeper>", "for": "<a game>"}` as JSON:
+a `checkout_url` back means the key can sell it (leave it unpaid; the session expires on its own and nothing is
+charged); `checkout_creation_failed` means a permission is missing, and the machine's log names the error Stripe gave.

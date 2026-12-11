@@ -129,7 +129,10 @@ products:
                                    # <handle> · until <date>' to this ledger, latched to this
                                    # machine's own key as a list_block is; the link may carry
                                    # ?held_by=, ?for= (a thing, beach or anything), ?as= (makers,
-                                   # players or bringers) and ?from=
+                                   # players or bringers) and ?from=; and for a game, ?kind=cup
+                                   # (one cup of it, at its law's cup ticket) or ?cup=<name> (a
+                                   # place in that cup, at the entry its maker set, until the day
+                                   # after its final), written '· a cup' or '· cup <name>'
     price:
       driver: stripe
       terms: https://example.com/api/engine   # THE LAW'S PRICE: no Stripe price at all — each ticket
@@ -262,6 +265,7 @@ You'll need:
 - Stripe keys (test mode is fine to start).
 - A `ADMIN_TOKEN` (long random string).
 - HTTPS in front (Stripe webhooks require it for production).
+- **The config on the host, if your deploys carry no file.** `TICKET_AGENT_CONFIG_YAML` holds the whole config as YAML text and is read instead of the file `TICKET_AGENT_CONFIG` names, so a deploy from GitHub (or from any machine) runs the operator's products without a local `config/agent.yaml`.
 - **`PURCHASES_DB_PATH` on persistent storage.** On a platform with ephemeral disks (Railway: `railway volume add --mount-path /data`, with `PURCHASES_DB_PATH=/data/purchases.sqlite`), a deploy without a volume wipes the purchase rows and the verifier's decisions. Stripe stays the record of every sale — a paid session or invoice whose row is gone is still ticketed from its own metadata, and `POST /admin/reissue/<in_…|cs_…>` repairs one by hand — but pending invoices, idempotency and the verifier's memory live in the database.
 
 ## Federation
