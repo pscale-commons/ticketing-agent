@@ -66,6 +66,23 @@ export function openDb(path: string): Database.Database {
 
     CREATE INDEX IF NOT EXISTS idx_verifier_decisions_lookup ON verifier_decisions (collective, position);
     CREATE INDEX IF NOT EXISTS idx_verifier_decisions_expiry ON verifier_decisions (decision, expires_at);
+
+    -- PAID DIRECT (brief:paid-direct 2.1): the Stripe account a handle is paid into, bound by that handle's own
+    -- key (lib/connect.ts). The account id stays here and on Stripe, where the account also carries the handle in
+    -- its metadata, so a lost database is mended from Stripe; it is never shown and never written on the beach.
+    CREATE TABLE IF NOT EXISTS payees (
+      handle      TEXT PRIMARY KEY COLLATE NOCASE,
+      account_id  TEXT NOT NULL,
+      created_at  TEXT NOT NULL,
+      updated_at  TEXT NOT NULL
+    );
+
+    -- each signed connect or stop is taken once
+    CREATE TABLE IF NOT EXISTS connect_nonces (
+      nonce    TEXT PRIMARY KEY,
+      handle   TEXT NOT NULL,
+      used_at  TEXT NOT NULL
+    );
   `);
 
   return db;

@@ -103,7 +103,7 @@ Milestone status (per protocol §8):
 
 ## Storage
 
-**SQLite at `data/purchases.sqlite`** (gitignored). Two tables: `purchases` (below) and `verifier_decisions` (local record of which registrations have been processed, so the verifier never re-audits a decision). The `purchases` table:
+**SQLite at `data/purchases.sqlite`** (gitignored). Four tables: `purchases` (below), `verifier_decisions` (local record of which registrations have been processed, so the verifier never re-audits a decision), and for paid direct `payees` (the Stripe account a handle is paid into, bound by its own key — a fiat-side fact like a Stripe reference, never on the beach) and `connect_nonces` (each signed connect taken once). The `purchases` table:
 
 | column | purpose |
 |---|---|

@@ -23,6 +23,7 @@ import * as rateLimit from '../lib/rate-limit.js';
 import { verifyGift } from '../drivers/gift.js';
 import { issueGrain } from '../lib/issuance.js';
 import { readTerms, soldHere, type Priced, type Use } from '../lib/terms.js';
+import { boundAccount } from '../lib/connect.js';
 
 const AGENT_ID_RE = /^[a-zA-Z0-9_:.\-]{2,128}$/;
 // What a shore ticket is for, and who gives it (the block financial-engine 1.12):
@@ -242,7 +243,7 @@ function nameCheckScript(beach: string): string {
 // THE LAW'S PRICE on the form: what the ticket is for, its while and what it opens, as the thing's law says them,
 // each amount the law offers to choose from (the one the link asked for chosen, else the law's first), and where
 // the buyer came from, to go back to once paid
-type PricedForm = { priced: Priced; forWhat: string; amount: number; back?: string };
+type PricedForm = { priced: Priced; forWhat: string; amount: number; back?: string; direct?: { to: string; account: string; share: number } };
 const OPENS_WORDS = { live: 'its pages and live play, while it lasts', open: 'open play: its open games, its world and its teams, while it lasts',
   seat: 'a seat: your name on its list of seats', colour: 'a colour\'s key: its keeper lets you in',
   cup: 'the making of one cup of it: the cup you make names this ticket', entry: 'a place in the cup, for you and the team you play in' } as const;
@@ -256,6 +257,7 @@ function pricedBlock(f: PricedForm): string {
       <dt>for</dt><dd>${escapeHtml(what)}</dd>
       <dt>while</dt><dd>${f.forWhat === 'beach' ? 'a month' : until ? 'until ' + escapeHtml(until) + ', the day after its final' : f.priced.days + ' days'}</dd>
       ${f.forWhat === 'beach' || f.forWhat === 'anything' ? '' : `<dt>opens</dt><dd>${escapeHtml(OPENS_WORDS[f.priced.opens.kind])}</dd>`}
+      ${f.direct ? `<dt>paid to</dt><dd>${escapeHtml(f.direct.to)} directly; the beach takes ${f.direct.share ? f.direct.share + '%' : 'nothing'}</dd>` : ''}
     </dl></div>
     <fieldset class="amounts"><legend>The price its law names</legend>${f.priced.amounts.map((p) =>
       `<label class="amt"><input type="radio" name="amount" value="${p}"${p === f.amount ? ' checked' : ''} /> ${pounds(p)}</label>`).join('')}</fieldset>
@@ -413,7 +415,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
     if (product.price.driver === 'stripe' && product.price.terms) {
       if (terms === 'invalid') return c.html(renderStatus('Not a ticket', 'The link names no thing this machine knows how to read.', product.id), 400);
       const sale = await lawsSale(ctx, product, product.price.terms, terms, c.req.query('amount'), c.req.query('back'), false);
-      if ('error' in sale) return c.html(renderStatus('Not sold here', sale.note, product.id), sale.status);
+      if ('error' in sale) return c.html(renderStatus(sale.error === 'not_on_sale' ? 'Not yet on sale' : 'Not sold here', sale.note, product.id), sale.status);
       return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH, prefill, sale.form));
     }
     return c.html(renderBuyForm(product, ctx.config.agent.beach ?? DEFAULT_BEACH, prefill));
@@ -464,10 +466,14 @@ export function purchaseRoutes(ctx: AppContext): Hono {
         if (product.price.terms) {
           const sale = await lawsSale(ctx, product, product.price.terms, terms, body.amount, body.back);
           if ('error' in sale) return c.json({ error: sale.error, note: sale.note, ...(sale.allowed ? { allowed: sale.allowed } : {}) }, sale.status);
-          const { priced, amount, back } = sale.form;
-          notes = JSON.stringify({ shore: terms, priced: { amount, days: priced.days, opens: priced.opens, ...(priced.until ? { until: priced.until } : {}) } });
+          const { priced, amount, back, direct } = sale.form;
+          // PAID DIRECT: the maker, their account and the beach's fee are kept with the purchase (here, never on the
+          // beach), so the webhook takes the sale only from that account and the line at the shore says who was paid
+          const fee = direct ? Math.round((amount * direct.share) / 100) : 0;
+          notes = JSON.stringify({ shore: terms, priced: { amount, days: priced.days, opens: priced.opens, ...(priced.until ? { until: priced.until } : {}),
+            ...(direct ? { direct: { to: direct.to, account: direct.account, fee } } : {}) } });
           return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined, notes,
-            { amount, currency: 'gbp', name: priced.name }, back);
+            { amount, currency: 'gbp', name: priced.name }, back, direct ? { account: direct.account, fee } : undefined);
         }
         return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined, notes);
       }
@@ -518,6 +524,14 @@ async function lawsSale(ctx: AppContext, product: Product, termsUrl: string, ter
       ? 'Its law takes no money yet: tickets for it are a test, written at the beach and never charged.'
       : 'Its law names another ticket machine.', status: 409 };
   }
+  // PAID DIRECT (brief:paid-direct 2.2): its line names a maker to be paid directly, so it is on sale only once that
+  // maker has connected their own account here and Stripe says the account takes payments
+  let direct: PricedForm['direct'];
+  if (priced.payee) {
+    const ready = await payeeReady(ctx, priced.payee);
+    if ('note' in ready) return { error: 'not_on_sale', note: ready.note, status: 409 };
+    direct = { to: priced.payee, account: ready.account, share: priced.share ?? 5 };
+  }
   const raw = typeof amountAsked === 'string' || typeof amountAsked === 'number' ? String(amountAsked).trim() : '';
   const asked = raw === '' ? priced.amounts[0]! : Number(raw);
   // the form offers every amount the law names, the one asked for chosen where it is one of them
@@ -532,7 +546,17 @@ async function lawsSale(ctx: AppContext, product: Product, termsUrl: string, ter
       if (u.protocol === 'https:' && u.origin === site.origin) back = u.toString();
     } catch { /* no way back: the machine's own page */ }
   }
-  return { form: { priced, forWhat, amount, ...(back ? { back } : {}) } };
+  return { form: { priced, forWhat, amount, ...(back ? { back } : {}), ...(direct ? { direct } : {}) } };
+}
+
+async function payeeReady(ctx: AppContext, handle: string): Promise<{ account: string } | { note: string }> {
+  // without the Connect endpoint's secret a sale on a maker's account is never heard, so no ticket would follow it
+  if (!ctx.env.STRIPE_CONNECT_WEBHOOK_SECRET) return { note: 'This machine does not yet hear sales on makers\' own accounts, so a ticket paid directly is not yet on sale.' };
+  const account = boundAccount(ctx, handle);
+  if (!account) return { note: `It is paid to ${handle} directly, and ${handle} has not connected their own account yet, so it is not yet on sale.` };
+  const state = await ctx.stripeDriver?.accountState?.(account).catch(() => null);
+  if (!state?.ready) return { note: `It is paid to ${handle} directly, and Stripe has not yet finished setting up ${handle}'s account, so it is not yet on sale.` };
+  return { account };
 }
 
 function bareId(prefixed: string): string {
@@ -551,6 +575,7 @@ async function handleStripe(
   notes?: string,
   priced?: { amount: number; currency: string; name: string },
   back?: string,
+  direct?: { account: string; fee: number },
 ): Promise<Response> {
   if (product.price.driver !== 'stripe') throw new Error('handleStripe called with wrong driver');
   if (!ctx.stripeDriver) {
@@ -570,6 +595,7 @@ async function handleStripe(
       buyer_agent_id,
       ...(email ? { email } : {}),
       ...(priced ? { priced } : {}),
+      ...(direct ? { direct } : {}),
       success_url: back ?? `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}/success?purchase=${purchase_id}`,
       cancel_url: `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}/cancel?purchase=${purchase_id}`,
     });

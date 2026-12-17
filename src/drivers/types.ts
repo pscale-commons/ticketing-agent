@@ -20,6 +20,10 @@ export type CreateCheckoutInput = {
   // THE LAW'S PRICE (a product priced by terms): the amount, in the currency's
   // smallest unit, and what the checkout calls it, as the thing's law says them
   priced?: { amount: number; currency: string; name: string };
+  // PAID DIRECT (brief:paid-direct 2.3): a direct charge on the maker's own
+  // connected account, the beach's share taken as the application fee (in the
+  // currency's smallest unit; 0 takes none)
+  direct?: { account: string; fee: number };
 };
 
 export type CreateCheckoutResult = {
@@ -40,6 +44,9 @@ export type WebhookEvent =
       buyer_agent_id?: string;
       // The buyer's own line for the list a register_buyer product keeps.
       line?: string;
+      // The connected account the event came from (a direct charge), as
+      // Stripe signed it; absent for a sale on the machine's own account.
+      account?: string;
     }
   // A subscription's later period was paid: extend the buyer's ticket. The
   // subscription carries product and buyer in its own metadata, so no
@@ -69,11 +76,16 @@ export type WebhookEvent =
 export type VerifyWebhookInput = {
   rawBody: string;
   signature: string | null;
+  // the Connect endpoint's event (events on connected accounts), signed with
+  // that endpoint's own secret
+  connect?: boolean;
 };
 
 export type CreateRefundInput = {
   driver_ref: string;
   reason?: string;
+  // a direct charge is refunded on the maker's account, the fee given back too
+  account?: string;
 };
 
 export type CreateRefundResult = {
@@ -107,13 +119,26 @@ export type PaidLookup = {
   currency: string;
 };
 
+// PAID DIRECT (brief:paid-direct 2.1): what Stripe says of a maker's connected
+// account — whether it can take payments yet, and whether this machine's Stripe
+// key is a test key — and never the id, which stays in the machine.
+export type AccountState = { ready: boolean; test: boolean };
+
 export interface PaymentDriver {
   readonly name: string;
   createCheckout(input: CreateCheckoutInput): Promise<CreateCheckoutResult>;
   verifyWebhook(input: VerifyWebhookInput): WebhookEvent;
   createRefund(input: CreateRefundInput): Promise<CreateRefundResult>;
   createInvoice?(input: CreateInvoiceInput): Promise<CreateInvoiceResult>;
-  lookupPaid?(driver_ref: string): Promise<PaidLookup | null>;
+  lookupPaid?(driver_ref: string, account?: string): Promise<PaidLookup | null>;
+  // PAID DIRECT: a connected account for a handle (its metadata names the
+  // handle, so a lost database is mended from Stripe), the hosted onboarding
+  // link, the account's state, and the handle let go
+  createAccount?(handle: string): Promise<string>;
+  findAccount?(handle: string): Promise<string | null>;
+  onboardingLink?(account: string, refresh_url: string, return_url: string): Promise<string>;
+  accountState?(account: string): Promise<AccountState>;
+  releaseAccount?(account: string): Promise<void>;
 }
 
 export class WebhookSignatureError extends Error {

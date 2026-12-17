@@ -30,19 +30,27 @@ const BEACH_HANDLE_RE = /^\s*beach\s*handle\s*$/i;
 export type StripeDriverOptions = {
   secretKey: string;
   webhookSecret: string;
+  // PAID DIRECT: the Connect endpoint's own signing secret (events on
+  // connected accounts arrive at their own endpoint, signed apart)
+  connectWebhookSecret?: string;
   stripe?: Stripe;
 };
 
 export class StripeDriver implements PaymentDriver {
   readonly name = 'stripe';
   readonly stripe: Stripe;
+  // a test key's accounts and charges are Stripe's test mode, and the pages say so
+  readonly test: boolean;
   private readonly webhookSecret: string;
+  private readonly connectWebhookSecret: string | undefined;
 
   constructor(opts: StripeDriverOptions) {
     // No apiVersion pin — let the SDK use its built-in default so the build
     // doesn't fight Stripe SDK upgrades.
     this.stripe = opts.stripe ?? new Stripe(opts.secretKey);
+    this.test = /^(sk|rk)_test_/.test(opts.secretKey);
     this.webhookSecret = opts.webhookSecret;
+    this.connectWebhookSecret = opts.connectWebhookSecret;
   }
 
   async createCheckout(input: CreateCheckoutInput): Promise<CreateCheckoutResult> {
@@ -94,10 +102,27 @@ export class StripeDriver implements PaymentDriver {
           }
         : {}),
     };
+    // PAID DIRECT (brief:paid-direct 2.3): a direct charge on the maker's own
+    // connected account, made with this machine's keys and the account named
+    // on the request: the maker is the seller, Stripe's fees and any refund or
+    // dispute are theirs, and the beach's share is the application fee. No bank
+    // transfer here: that needs the payer as a customer on their account.
+    let session: Stripe.Checkout.Session;
+    if (input.direct) {
+      if (fixed) throw new Error(`product ${input.product.id}: a direct charge is priced by the law, never by a Stripe price of the machine's`);
+      session = await this.stripe.checkout.sessions.create({
+        ...base,
+        payment_intent_data: {
+          metadata,
+          ...(input.direct.fee > 0 ? { application_fee_amount: input.direct.fee } : {}),
+        },
+      }, { stripeAccount: input.direct.account });
+      if (!session.url) throw new Error('Stripe Checkout Session created but had no url');
+      return { checkout_url: session.url, driver_ref: session.id };
+    }
     // A bank transfer beside the card: it needs the payer as a customer before
     // checkout, and Stripe offers it only once switched on for the account —
     // until then (or for a subscription) the same checkout runs on its own.
-    let session: Stripe.Checkout.Session;
     if (input.product.bank_transfer && input.email && !recurring) {
       const customer = await this.customerFor(input.email, input.buyer_agent_id);
       try {
@@ -127,6 +152,21 @@ export class StripeDriver implements PaymentDriver {
     // a subscription period, an invoice id (in_…). Refunds attach to the
     // payment_intent behind either — retrieve to find it. A subscription's
     // first period is a session whose payment sits on its invoice.
+    // A direct charge lives on the maker's account: read and refunded there,
+    // and the beach gives its fee back with it.
+    if (input.account) {
+      const on = { stripeAccount: input.account };
+      const session = await this.stripe.checkout.sessions.retrieve(input.driver_ref, {}, on);
+      const pi = session.payment_intent;
+      const payment_intent = typeof pi === 'string' ? pi : pi?.id;
+      if (!payment_intent) throw new Error(`Stripe ${input.driver_ref} has no payment_intent (was it paid?)`);
+      const refund = await this.stripe.refunds.create({
+        payment_intent,
+        refund_application_fee: true,
+        ...(input.reason ? { metadata: { reason: input.reason } } : {}),
+      }, on);
+      return { refund_id: refund.id };
+    }
     let invoice_id: string | null = input.driver_ref.startsWith('in_') ? input.driver_ref : null;
     let payment_intent: string | null = null;
     if (!invoice_id) {
@@ -203,9 +243,9 @@ export class StripeDriver implements PaymentDriver {
   // Read a session (cs_…) or an invoice (in_…) back from Stripe: whether it is
   // paid, and what it sold to whom — its metadata, or an invoice's Beach handle
   // field, or a renewal's subscription metadata.
-  async lookupPaid(driver_ref: string): Promise<PaidLookup | null> {
+  async lookupPaid(driver_ref: string, account?: string): Promise<PaidLookup | null> {
     if (driver_ref.startsWith('cs_')) {
-      const s = await this.stripe.checkout.sessions.retrieve(driver_ref);
+      const s = await this.stripe.checkout.sessions.retrieve(driver_ref, {}, account ? { stripeAccount: account } : undefined);
       return {
         paid: s.payment_status === 'paid',
         purchase_id: s.metadata?.purchase_id ?? null,
@@ -235,17 +275,68 @@ export class StripeDriver implements PaymentDriver {
     return null;
   }
 
+  // ── PAID DIRECT (brief:paid-direct 2.1): a maker's own connected account ──
+  // Made with the configuration for a platform whose sellers sell for
+  // themselves: their own full Stripe dashboard, Stripe's fees paid by the
+  // account, and Stripe, not the beach, liable for a negative balance, so the
+  // platform pays no Connect fees. Its metadata names the handle it was bound
+  // to, so a machine whose database is lost finds it again.
+  async createAccount(handle: string): Promise<string> {
+    const account = await this.stripe.accounts.create({
+      controller: {
+        fees: { payer: 'account' },
+        losses: { payments: 'stripe' },
+        stripe_dashboard: { type: 'full' },
+      },
+      metadata: { handle },
+    });
+    return account.id;
+  }
+
+  async findAccount(handle: string): Promise<string | null> {
+    const want = handle.toLowerCase();
+    for await (const a of this.stripe.accounts.list({ limit: 100 })) {
+      if ((a.metadata?.handle ?? '').toLowerCase() === want) return a.id;
+    }
+    return null;
+  }
+
+  // Stripe's own hosted onboarding: who they are, and their bank, checked by Stripe
+  async onboardingLink(account: string, refresh_url: string, return_url: string): Promise<string> {
+    const link = await this.stripe.accountLinks.create({ account, type: 'account_onboarding', refresh_url, return_url });
+    return link.url;
+  }
+
+  async accountState(account: string): Promise<{ ready: boolean; test: boolean }> {
+    const a = await this.stripe.accounts.retrieve(account);
+    return { ready: !!a.charges_enabled, test: this.test };
+  }
+
+  // The handle let go: the account stays the maker's, no longer named for them here
+  async releaseAccount(account: string): Promise<void> {
+    await this.stripe.accounts.update(account, { metadata: { handle: '' } });
+  }
+
   verifyWebhook(input: VerifyWebhookInput): WebhookEvent {
     if (!input.signature) {
       throw new WebhookSignatureError('missing Stripe-Signature header');
     }
+    const secret = input.connect ? this.connectWebhookSecret : this.webhookSecret;
+    if (!secret) throw new WebhookSignatureError('no signing secret for the Connect endpoint (STRIPE_CONNECT_WEBHOOK_SECRET)');
     let event: Stripe.Event;
     try {
-      event = this.stripe.webhooks.constructEvent(input.rawBody, input.signature, this.webhookSecret);
+      event = this.stripe.webhooks.constructEvent(input.rawBody, input.signature, secret);
     } catch (err) {
       throw new WebhookSignatureError(`signature verification failed: ${(err as Error).message}`);
     }
+    // an event from a connected account names it, as Stripe signed it; the
+    // Connect endpoint takes nothing else, and the machine's own nothing of it
+    if (!!input.connect !== !!event.account) {
+      return { kind: 'ignored', reason: input.connect ? 'connect-endpoint:no-account' : 'own-endpoint:connected-account' };
+    }
     if (event.type === 'invoice.paid') {
+      // a maker's own invoices on their own account are their business, never a ticket here
+      if (input.connect) return { kind: 'ignored', reason: 'connect-endpoint:invoice' };
       return parseInvoicePaid(event.data.object as Stripe.Invoice);
     }
     // A card pays at once (checkout.session.completed, paid). A bank transfer
@@ -274,6 +365,7 @@ export class StripeDriver implements PaymentDriver {
       ...(session.metadata?.product_id ? { product_id: session.metadata.product_id } : {}),
       ...(session.metadata?.buyer_agent_id ? { buyer_agent_id: session.metadata.buyer_agent_id } : {}),
       ...(lineOf(session) ? { line: lineOf(session) } : {}),
+      ...(event.account ? { account: event.account } : {}),
     };
   }
 }

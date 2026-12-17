@@ -78,21 +78,33 @@ function bareAgent(id: string): string {
   return id.startsWith('agent:') ? id.slice('agent:'.length) : id;
 }
 
-async function fetchEd25519Pubkey(client: McpClient, gifter_bare_id: string): Promise<string | null> {
-  // Read the whole passport block — small, simpler than chasing the right
-  // (S, P) for a position-9 subtree read.
-  const text = await client.callTool('bsp', {
-    agent_id: gifter_bare_id,
-    block: 'passport',
-    spindle: null,
-    pscale_attention: null,
-  });
+// THE PUBLISHED SIGNING HALF (pscale_key_publish): passport:<handle> 9 holds the
+// public halves in the spine form the router writes, {_: note, 1: ed25519,
+// 2: x25519}; a passport published before that names it `ed25519`. Read the
+// whole passport (spindle 0 takes it whole at any size): small, and simpler than
+// chasing the right (S, P) for a position-9 subtree read. With a beach, the
+// passport at that beach; without, the default beach's. Also what a maker's
+// signed connect is checked against (lib/connect.ts).
+export async function publishedSigningKey(client: McpClient, handle: string, beach?: string): Promise<string | null> {
+  const text = await client.callTool('bsp', beach
+    ? { agent_id: beach, block: `passport:${handle}`, spindle: '0', pscale_attention: null }
+    : { agent_id: handle, block: 'passport', spindle: '0', pscale_attention: null });
   const block = parseWholeBlock(text);
   if (!block) return null;
   const keys = block['9'];
   if (typeof keys !== 'object' || keys === null) return null;
-  const ed = (keys as Record<string, unknown>).ed25519;
+  const k = keys as Record<string, unknown>;
+  const ed = typeof k['1'] === 'string' ? k['1'] : k.ed25519;
   return typeof ed === 'string' ? ed : null;
+}
+
+// A detached Ed25519 signature (base64) over a message, by a public half (base64)
+export function signedBy(message: string, signatureB64: string, pubkeyB64: string): 'ok' | 'pubkey-malformed' | 'signature-malformed' | 'signature-mismatch' {
+  const pubkey = fromBase64(pubkeyB64);
+  if (!pubkey || pubkey.length !== 32) return 'pubkey-malformed';
+  const sig = fromBase64(signatureB64);
+  if (!sig || sig.length !== 64) return 'signature-malformed';
+  return nacl.sign.detached.verify(new TextEncoder().encode(message), sig, pubkey) ? 'ok' : 'signature-mismatch';
 }
 
 export async function verifyGift(input: VerifyGiftInput): Promise<VerifyGiftResult> {
@@ -107,24 +119,20 @@ export async function verifyGift(input: VerifyGiftInput): Promise<VerifyGiftResu
   if (now.getTime() - issuedMs > window) return { ok: false, reason: 'gift-expired' };
 
   const gifter_bare = bareAgent(input.gifter_agent_id);
-  const pubkeyB64 = await fetchEd25519Pubkey(input.client, gifter_bare);
+  const pubkeyB64 = await publishedSigningKey(input.client, gifter_bare);
   if (!pubkeyB64) return { ok: false, reason: 'gifter-pubkey-not-published' };
-  const pubkey = fromBase64(pubkeyB64);
-  if (!pubkey || pubkey.length !== 32) return { ok: false, reason: 'gifter-pubkey-malformed' };
-
-  const sig = fromBase64(input.signature);
-  if (!sig || sig.length !== 64) return { ok: false, reason: 'signature-malformed' };
-
-  const message = new TextEncoder().encode(
+  const checked = signedBy(
     giftMessage({
       product_id: input.product_id,
       buyer_agent_id: input.buyer_agent_id,
       issued_at: input.issued_at,
       nonce: input.nonce,
     }),
+    input.signature,
+    pubkeyB64,
   );
-  const ok = nacl.sign.detached.verify(message, sig, pubkey);
-  return ok ? { ok: true } : { ok: false, reason: 'signature-mismatch' };
+  if (checked === 'ok') return { ok: true };
+  return { ok: false, reason: checked === 'pubkey-malformed' ? 'gifter-pubkey-malformed' : checked };
 }
 
 export class GiftDriver implements PaymentDriver {

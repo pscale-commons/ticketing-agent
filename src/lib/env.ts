@@ -8,6 +8,9 @@ const envSchema = z.object({
   TICKET_AGENT_CONFIG_YAML: z.string().optional(),
   STRIPE_SECRET_KEY: z.string().optional(),
   STRIPE_WEBHOOK_SECRET: z.string().optional(),
+  // PAID DIRECT: the signing secret of the Connect endpoint, /webhook/stripe-connect, which hears events on makers'
+  // own connected accounts; without it no direct ticket is ever issued, and direct sales are refused
+  STRIPE_CONNECT_WEBHOOK_SECRET: z.string().optional(),
   ADMIN_TOKEN: z.string().min(1, 'ADMIN_TOKEN is required'),
   RATE_LIMIT_WEBHOOK: z.string().url().optional(),
   PORT: z.coerce.number().int().positive().default(8080),

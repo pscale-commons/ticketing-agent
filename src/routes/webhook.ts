@@ -20,16 +20,22 @@
 // and the operator handles it via admin tooling.
 
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import type { AppContext } from '../types.js';
 import type { PurchaseRow } from '../lib/db.js';
 import { WebhookSignatureError } from '../drivers/types.js';
 import * as rateLimit from '../lib/rate-limit.js';
-import { issueGrain, issueForPayment } from '../lib/issuance.js';
+import { issueGrain, issueForPayment, directOf, noted } from '../lib/issuance.js';
 
 export function webhookRoutes(ctx: AppContext): Hono {
   const app = new Hono();
 
-  app.post('/webhook/stripe', async (c) => {
+  // The machine's own account's events, and — at their own endpoint, signed with its own secret — the events on
+  // makers' connected accounts, which is where a direct sale completes. One handling for both.
+  app.post('/webhook/stripe', (c) => handle(c, false));
+  app.post('/webhook/stripe-connect', (c) => handle(c, true));
+
+  async function handle(c: Context, connect: boolean) {
     if (!ctx.stripeDriver) {
       ctx.log.error({}, 'webhook fired but stripe driver not configured');
       return c.json({ error: 'stripe_not_configured' }, 500);
@@ -40,7 +46,7 @@ export function webhookRoutes(ctx: AppContext): Hono {
 
     let event;
     try {
-      event = ctx.stripeDriver.verifyWebhook({ rawBody, signature });
+      event = ctx.stripeDriver.verifyWebhook({ rawBody, signature, ...(connect ? { connect } : {}) });
     } catch (err) {
       if (err instanceof WebhookSignatureError) {
         ctx.log.warn({ err: err.message }, 'stripe webhook signature rejected');
@@ -69,6 +75,13 @@ export function webhookRoutes(ctx: AppContext): Hono {
       .get(purchase_id) as PurchaseRow | undefined;
 
     if (!row) {
+      // A direct sale with no row cannot say at the shore that it was paid
+      // direct, and written as pot money it would be shared out though the
+      // beach never held it: the operator writes its line by hand.
+      if (event.account) {
+        ctx.log.error({ purchase_id, driver_ref }, 'DIRECT SALE WITH NO ROW — no ticket issued; write the IN line by hand, closing "paid direct to <maker> · beach £<fee>"');
+        return c.json({ ok: true, ignored: 'direct-sale-without-row' });
+      }
       // The pending row is gone (a lost database), but the session or invoice
       // says what it sold and to whom: Stripe is the record of the sale.
       if (event.product_id && event.buyer_agent_id) {
@@ -94,6 +107,14 @@ export function webhookRoutes(ctx: AppContext): Hono {
       ctx.log.warn({ purchase_id, status: row.status }, 'webhook for non-pending purchase; ignoring');
       return c.json({ ok: true, ignored: `status:${row.status}` });
     }
+    // A direct sale completes only from the account it was made on, as Stripe
+    // signed it, and a sale on the machine's own account only from there: one
+    // maker's account can never complete another's purchase.
+    const direct = directOf(row);
+    if ((direct?.account ?? null) !== (event.account ?? null)) {
+      ctx.log.warn({ purchase_id, direct: !!direct, from_connected: !!event.account }, 'webhook from an account the purchase was not made on; ignoring');
+      return c.json({ ok: true, ignored: 'account-mismatch' });
+    }
 
     const product = ctx.config.products.find((p) => p.id === row.product_id);
     if (!product) {
@@ -110,7 +131,7 @@ export function webhookRoutes(ctx: AppContext): Hono {
       ctx.db
         .prepare("UPDATE purchases SET status = 'rate_limited', notes = ?, amount_cents = ?, currency = ? WHERE id = ?")
         .run(
-          `rate-limit cap-hit at webhook: ${decision.reason} (cap=${decision.cap}, hour=${decision.hour_count}, day=${decision.day_count})`,
+          noted(row.notes, `rate-limit cap-hit at webhook: ${decision.reason} (cap=${decision.cap}, hour=${decision.hour_count}, day=${decision.day_count})`),
           amount_cents,
           currency,
           purchase_id,
@@ -143,7 +164,7 @@ export function webhookRoutes(ctx: AppContext): Hono {
       return c.json({ ok: true, error: 'grain_issuance_failed' });
     }
     return c.json({ ok: true, pair_id: result.pair_id, issuer_side: result.issuer_side });
-  });
+  }
 
   return app;
 }
