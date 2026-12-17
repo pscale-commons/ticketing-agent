@@ -5,6 +5,7 @@ const SECRET_KEYS = [
   'TICKET_AGENT_SECRET',
   'STRIPE_SECRET_KEY',
   'STRIPE_WEBHOOK_SECRET',
+  'STRIPE_CONNECT_WEBHOOK_SECRET',
   'ADMIN_TOKEN',
   'authorization',
   'cookie',

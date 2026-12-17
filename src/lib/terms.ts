@@ -3,8 +3,9 @@
 // beach's engine at every checkout and never from the link that brought the buyer. The engine is the one reading
 // of a law's ticket line ('ticket: 30 days · £3 · opens a seat'), so this machine parses no law of its own:
 //
-//   GET <terms>?thing=<thing>  → { law: {…}, thing: { name, makers, ticket: { ticketDays, ticketPrices, machine,
-//                                  opens } | null, cup: { ticketDays, ticketPrices, machine } | null, why? } }
+//   GET <terms>?thing=<thing>  → { law: {…, share, directShare?}, thing: { name, makers, ticket: { ticketDays,
+//                                  ticketPrices, machine, opens, payee?, notOnSale? } | null, cup: { ticketDays,
+//                                  ticketPrices, machine } | null, why? } }
 //   GET <terms>?thing=<game>&cup=<name>  → the same, and thing.entry: { cup, title, final, until, ticketDays,
 //                                  ticketPrices, machine, why? }, a place in that cup at the entry its maker set
 //   GET <terms>                → { law: { machine, ticketDays, ticketPrices, contribution: { 2: 100, … } } }
@@ -33,6 +34,10 @@ export type Priced = {
   name: string;        // what the checkout calls it
   opens: Opens;
   until?: string;      // an entry's own end, the day after its cup's final (YYYY-MM-DD), where the engine names one
+  // PAID DIRECT (brief:paid-direct 2.2): the maker its line says it is paid to, one of the makers its law names, and
+  // the beach's share of a direct sale in percent (the engine's 'direct share', else its 'beach share'), taken as the fee
+  payee?: string;
+  share?: number;
 };
 
 export type TermsError = { error: 'terms_unread' | 'no_ticket'; note: string };
@@ -47,6 +52,12 @@ function daysOf(d: unknown, fallback: number): number {
   const n = Number(d);
   return Number.isFinite(n) && n > 0 && n <= MAX_DAYS ? n : fallback;
 }
+// the beach's share of a direct sale, in percent: the engine's 'direct share' where its law names one, else its 'beach
+// share' (financial-engine 1.11113), else 5 as the engine settled on 5 December 2026
+function shareOf(law: Record<string, unknown>): number {
+  for (const v of [law.directShare, law.share]) { const n = Number(v); if (v != null && v !== '' && Number.isFinite(n) && n >= 0 && n < 100) return n; }
+  return 5;
+}
 function opensOf(o: unknown): Opens {
   const x = (o ?? {}) as { kind?: unknown; colour?: unknown };
   if (x.kind === 'seat') return { kind: 'seat' };
@@ -59,7 +70,7 @@ export async function readTerms(terms: string, forWhat: string, fetchImpl: typeo
   const thing = forWhat !== 'beach' && forWhat !== 'anything' ? forWhat : '';
   if (use && !thing) return { error: 'no_ticket', note: 'a cup, or a place in one, is of a game: name the game' };
   const url = thing ? `${terms}?thing=${encodeURIComponent(thing)}${use?.kind === 'entry' ? `&cup=${encodeURIComponent(use.cup)}` : ''}` : terms;
-  let j: { law?: Record<string, unknown>; thing?: { ticket?: Record<string, unknown> | null; cup?: Record<string, unknown> | null; entry?: Record<string, unknown> | null; why?: string } };
+  let j: { law?: Record<string, unknown>; thing?: { makers?: unknown; ticket?: Record<string, unknown> | null; cup?: Record<string, unknown> | null; entry?: Record<string, unknown> | null; why?: string } };
   try {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 8000);
@@ -93,7 +104,13 @@ export async function readTerms(terms: string, forWhat: string, fetchImpl: typeo
     if (!t) return { error: 'no_ticket', note: j.thing?.why || `${thing}'s law sells no ticket` };
     const days = daysOf(t.ticketDays, 30), amounts = pence(t.ticketPrices);
     if (!amounts.length) return { error: 'no_ticket', note: `${thing}'s law names no price` };
-    return { amounts, days, machine: String(t.machine ?? ''), name: `A ticket for ${thing} · ${days} days`, opens: opensOf(t.opens) };
+    // PAID DIRECT: its line names one of its makers to be paid directly, or it is not yet on sale
+    if (typeof t.notOnSale === 'string' && t.notOnSale) return { error: 'no_ticket', note: t.notOnSale };
+    const payee = typeof t.payee === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(t.payee) ? t.payee : '';
+    const makers = Array.isArray(j.thing?.makers) ? (j.thing!.makers as unknown[]).map((m) => String(m).toLowerCase()) : [];
+    if (payee && !makers.includes(payee.toLowerCase())) return { error: 'no_ticket', note: `${payee} is not one of ${thing}'s makers: a ticket paid directly pays one of them, so it is not yet on sale` };
+    return { amounts, days, machine: String(t.machine ?? ''), name: `A ticket for ${thing} · ${days} days`, opens: opensOf(t.opens),
+      ...(payee ? { payee, share: shareOf(law) } : {}) };
   }
   if (forWhat === 'beach') {
     const c = (law.contribution ?? {}) as Record<string, unknown>;

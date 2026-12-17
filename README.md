@@ -24,6 +24,7 @@ Forkable in an afternoon. The whole thing is ~2k lines of TypeScript over a smal
 | Refunds: Stripe refund + grain revoke | ✅ M5 | `src/routes/admin.ts` |
 | Gift driver (Ed25519-signed redemption) | ✅ M6 | `src/drivers/gift.ts` |
 | Manual driver (bank transfer + admin mark-paid) | ✅ M6 | `src/drivers/manual.ts` |
+| Paid direct: a maker's own Stripe account, bound by their key (Stripe Connect, direct charges) | ✅ | `src/lib/connect.ts`, `src/routes/connect.ts` |
 
 ## Stack
 
@@ -61,6 +62,7 @@ Two files — both are validated at startup; bad values fail loud rather than si
 | `ADMIN_TOKEN` | All flows | Bearer token gating `/admin/*` endpoints. |
 | `STRIPE_SECRET_KEY` | Stripe products | Otherwise leave unset. |
 | `STRIPE_WEBHOOK_SECRET` | Stripe products | Webhook signature verification is non-negotiable. |
+| `STRIPE_CONNECT_WEBHOOK_SECRET` | Paid direct | The signing secret of the endpoint that listens to events on connected accounts (`/webhook/stripe-connect`). Without it, direct tickets are refused as not yet on sale. |
 | `RATE_LIMIT_WEBHOOK` | Optional | If set, POSTed when a per-product cap is hit at issuance. |
 | `PORT` | Optional, defaults `8080` | |
 | `PUBLIC_URL` | Optional, defaults `http://localhost:8080` | Used in `success_url` / `cancel_url` for Stripe and in catalogue links. |
@@ -176,6 +178,9 @@ verifier:
   - **Manual**: `{ buyer_agent_id }` → returns `{ purchase_id, status: "pending", instructions, reference }`.
 - `GET /share/:product_id/{success,cancel}` — minimal landing pages.
 - `POST /webhook/stripe` — Stripe Checkout Session webhook. Signature-verified, idempotent, rate-limited at issuance time.
+- `POST /webhook/stripe-connect` — the same, for events on makers' connected accounts (a direct sale), signed with `STRIPE_CONNECT_WEBHOOK_SECRET`; a sale completes only from the account it was made on.
+- `GET /connect/:handle` — open to anyone, from any page: `{ handle, connected, ready, test, dashboard? }`. Never the account id.
+- `POST /connect` — `{ handle, issued_at, nonce, signature, stop?, back }`, signed by the handle's own key (see "Paid direct"); answers `{ url, ready }` (Stripe's hosted onboarding, or the maker's dashboard once ready) or, with `stop: true`, `{ stopped }`.
 - `GET /health` — agent identity + product count.
 
 ### Admin (require `Authorization: Bearer <ADMIN_TOKEN>`)
@@ -197,6 +202,16 @@ verifier:
 A recurring price makes the checkout a **subscription**: the first period is issued as above, and each later period arrives as `invoice.paid` (`subscription_cycle`) and re-reaches the same grain with a fresh expiry. Give the product a `duration_days` a few days past the billing period so a retried card never lapses a ticket. The webhook endpoint must listen for `checkout.session.completed` **and** `invoice.paid` — and, for a product that offers a bank transfer, `checkout.session.async_payment_succeeded` (a transfer completes the checkout unpaid and pays when the money lands). Until Stripe has switched bank transfers on for the account, such a product's checkout falls back to card.
 
 Refund: `POST /admin/refund/:id` with `{ reason }`. Calls `stripe.refunds.create` then writes a `[ticket-revoked]` envelope to `<issuer-side>.1` of the grain. The verifier picks this up on the next tick.
+
+### Paid direct (Stripe Connect)
+
+A maker connects their own Stripe account once and is then the seller of their own tickets: the money goes straight into their account, and the beach's share is taken as an application fee (brief:paid-direct on the beach; payway 4.1 and 6.4: whoever owns a thing chooses the machine that sells it, with no cut at the protocol).
+
+- **The key binds.** `POST /connect` carries a signature by the Ed25519 half the handle's passport publishes at its 9.1 (`pscale_key_publish`, as a gift's signature is checked), over `ticket-connect:<this machine's origin>:<handle>:<issued_at>:<nonce>` (`ticket-connect-stop:…` to stop), within ten minutes and once per nonce. No other hand can bind, change or stop a handle's account, and the word never leaves the maker's device: the page derives the pair from it, as the router does. A passport with no published half is told to publish first.
+- **The account** is made the way a platform whose sellers sell for themselves makes one: `controller: { fees: { payer: 'account' }, losses: { payments: 'stripe' }, stripe_dashboard: { type: 'full' } }`, its metadata naming the handle. The maker goes through Stripe's hosted onboarding (an Account Link) and keeps their own full dashboard for payouts and refunds. The id stays in the machine (`payees`) and at Stripe; a signed connect after a lost database finds the account again rather than making a second one.
+- **The law says so.** A thing's ticket line closing `· paid to <maker>` (one of the makers its law names; the engine reads it) is sold only once that maker is connected and Stripe says the account takes payments; otherwise the door says it is not yet on sale. A line with no `paid to` keeps the pot's way.
+- **The sale** is a direct charge: the Checkout Session is created on the maker's account (`stripeAccount`), with `payment_intent_data.application_fee_amount` the beach's share — the engine's `direct share`, else its `beach share` (5%) — of the amount. Stripe's fees, refunds and disputes are the maker's. It completes at `/webhook/stripe-connect`, only from the account it was made on, and the IN line at the shore closes `· paid direct to <maker> · beach £<fee>`, which the engine shares none of. A refund from `/admin/refund` is made on the maker's account and gives the fee back; a refund the maker makes in their own dashboard leaves the fee with the beach (Stripe refunds an application fee only when the platform asks).
+- **Never written as pot money.** A direct sale whose row is gone is not reissued from Stripe's metadata (its line would lose "paid direct"): the machine logs it for the operator to write by hand.
 
 ### Gift
 
@@ -227,10 +242,13 @@ The audit collective is `sed:<verifier-bare-id>-audit-<yyyy-mm>` on the agent's 
 
 ## Storage shape
 
-SQLite at `data/purchases.sqlite`. Two tables:
+SQLite at `data/purchases.sqlite`. Four tables:
 
 - `purchases` — fiat-side state only. Pending → paid/rate_limited/failed/refunded transitions; idempotency key for webhooks; Stripe `driver_ref` for refund lookup; `gift` purchases use the nonce as `driver_ref`.
 - `verifier_decisions` — local tracking of which `(collective, position, decision)` combinations have been written to the audit log. UNIQUE on the triple; a verified→revoked transition writes a new `rejected` row.
+
+- `payees` — the Stripe account each handle is paid into, bound by that handle's key (paid direct). Never shown, never on the beach; the account's own metadata names the handle too.
+- `connect_nonces` — each signed connect or stop, taken once.
 
 **Ticket truth lives on the substrate, not in SQLite.** The local DB is purely for fiat-side bookkeeping.
 

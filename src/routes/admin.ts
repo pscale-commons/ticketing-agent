@@ -15,7 +15,7 @@ import * as rateLimit from '../lib/rate-limit.js';
 import { buildRevoked } from '../lib/envelope.js';
 import { revoke, determineSide } from '../lib/grain.js';
 import { derivePassphrase } from '../lib/grain-passphrase.js';
-import { issueGrain, issuerOf, issueForPayment } from '../lib/issuance.js';
+import { issueGrain, issuerOf, issueForPayment, directOf, noted } from '../lib/issuance.js';
 
 function bareAgent(id: string): string {
   return id.startsWith('agent:') ? id.slice('agent:'.length) : id;
@@ -100,7 +100,9 @@ export function adminRoutes(ctx: AppContext): Hono {
         return c.json({ error: 'no_driver_ref_on_purchase' }, 500);
       }
       try {
-        const result = await ctx.stripeDriver.createRefund({ driver_ref: row.driver_ref, reason });
+        // a direct sale is refunded on the maker's own account, where it was made
+        const direct = directOf(row);
+        const result = await ctx.stripeDriver.createRefund({ driver_ref: row.driver_ref, reason, ...(direct ? { account: direct.account } : {}) });
         refund_id = result.refund_id;
       } catch (err) {
         ctx.log.error(
@@ -142,7 +144,7 @@ export function adminRoutes(ctx: AppContext): Hono {
           )
           .run(
             new Date().toISOString(),
-            `refunded but grain revoke failed: ${(err as Error).message}`,
+            noted(row.notes, `refunded but grain revoke failed: ${(err as Error).message}`),
             purchase_id,
           );
         return c.json({ error: 'grain_revoke_failed', stripe_refunded: true, refund_id }, 502);
@@ -156,7 +158,7 @@ export function adminRoutes(ctx: AppContext): Hono {
       )
       .run(
         new Date().toISOString(),
-        `refunded via /admin/refund: ${reason}` + (refund_id ? ` (stripe ${refund_id})` : ''),
+        noted(row.notes, `refunded via /admin/refund: ${reason}` + (refund_id ? ` (stripe ${refund_id})` : '')),
         purchase_id,
       );
 
@@ -265,7 +267,7 @@ export function adminRoutes(ctx: AppContext): Hono {
     const note =
       `reissued ${nowIso(new Date())} after: ${row.notes ?? 'failed'}` +
       (typeof body.notes === 'string' && body.notes ? ` — ${body.notes}` : '');
-    ctx.db.prepare('UPDATE purchases SET notes = ? WHERE id = ?').run(note, purchase_id);
+    ctx.db.prepare('UPDATE purchases SET notes = ? WHERE id = ?').run(noted(row.notes, note), purchase_id);
     const fresh = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(purchase_id) as PurchaseRow;
 
     const result = await issueGrain({ ctx, purchase: fresh, product });

@@ -31,10 +31,26 @@ export function issuerOf(ctx: AppContext, product: Product): string {
 // thing's law priced it, the law's while and what it opens. A note that is not ours reads as nothing.
 type SaleNotes = {
   shore?: { for?: string; from?: string; as?: string; kind?: string; cup?: string };
-  priced?: { amount?: number; days?: number; opens?: { kind?: string; colour?: string; cup?: string }; until?: string };
+  priced?: { amount?: number; days?: number; opens?: { kind?: string; colour?: string; cup?: string }; until?: string;
+    // PAID DIRECT: the maker paid, their account (kept here, never written anywhere) and the beach's fee in pence
+    direct?: { to?: string; account?: string; fee?: number } };
 };
 function saleOf(purchase: PurchaseRow): SaleNotes {
   try { const n = JSON.parse(purchase.notes ?? '{}') as SaleNotes; return n && typeof n === 'object' ? n : {}; } catch { return {}; }
+}
+// A purchase's notes with a word added: beside the sale it keeps, never over it, so a failed issuance, a held sale or a
+// refund still knows what the ticket was for and whom a direct sale paid, and a reissue writes the same line
+export function noted(notes: string | null, text: string): string {
+  try {
+    const n = JSON.parse(notes ?? '');
+    if (n && typeof n === 'object' && !Array.isArray(n)) return JSON.stringify({ ...n, note: text });
+  } catch { /* plain words: the word replaces them, as before */ }
+  return text;
+}
+// PAID DIRECT: the maker a sale paid and the account it was made on (brief:paid-direct 2.4), or null for the pot's way
+export function directOf(purchase: PurchaseRow): { to: string; account: string; fee: number } | null {
+  const d = saleOf(purchase).priced?.direct;
+  return d && typeof d.to === 'string' && typeof d.account === 'string' ? { to: d.to, account: d.account, fee: Number(d.fee) || 0 } : null;
 }
 // the ticket's while: the law's where it priced the ticket, else the product's
 function daysFor(product: Product, sale: SaleNotes): number {
@@ -129,7 +145,7 @@ export async function issueGrain(input: IssueInput): Promise<IssueResult> {
   } catch (err) {
     ctx.db
       .prepare("UPDATE purchases SET status = 'failed', notes = ? WHERE id = ?")
-      .run(`grain establish failed: ${(err as Error).message}`, purchase.id);
+      .run(noted(purchase.notes, `grain establish failed: ${(err as Error).message}`), purchase.id);
     ctx.log.error(
       { purchase_id: purchase.id, product_id: product.id, err: (err as Error).message },
       'grain issuance FAILED',
@@ -309,11 +325,16 @@ async function writeShoreLine(
   const use = !aGame ? '' : terms.kind === 'cup' ? ' · a cup' : terms.cup && /^[a-z0-9][a-z0-9-]{0,31}$/.test(terms.cup) ? ` · cup ${terms.cup}` : '';
   const forWhat = named === 'beach' ? 'the beach' : named + use + column;
   const from = terms.from && /^[A-Za-z0-9_-]{1,32}$/.test(terms.from) ? terms.from : holder;
-  const pounds = (amount_cents / 100).toFixed(amount_cents % 100 ? 2 : 0);
+  const money = (p: number) => (p / 100).toFixed(p % 100 ? 2 : 0);
+  const pounds = money(amount_cents);
   // an entry runs until the day after its cup's final, as the cup's page holds it; anything else for its days
   const until = use.startsWith(' · cup ') && sale.priced?.until && /^\d{4}-\d\d-\d\d$/.test(sale.priced.until)
     ? sale.priced.until : ticketExpiry(now, days).slice(0, 10);
-  const line = `IN — £${pounds} · from ${from} · for ${forWhat} · held by ${holder} · until ${until}`;
+  // PAID DIRECT (brief:paid-direct 2.4): the sale went straight to its maker's own account, so the line says so and
+  // the engine shares none of it; only the fee is the beach's
+  const d = sale.priced?.direct, fee = Math.max(0, Math.round(Number(d?.fee) || 0));
+  const direct = d?.to && /^[A-Za-z0-9_-]{1,32}$/.test(d.to) ? ` · paid direct to ${d.to} · beach £${money(fee)}` : '';
+  const line = `IN — £${pounds} · from ${from} · for ${forWhat} · held by ${holder} · until ${until}${direct}`;
   return appendUnderOwnKey(ctx, product, product.shore_ledger!, { _: line, '1': from, '3': now.toISOString(), '4': named === 'beach' ? 'the beach' : named, '5': pounds, '6': holder },
     `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <a thing, a thing · its column, the beach, or anything> · held by <handle> · until <date>'.`,
     purchase.id, holder, 'line written at the shore', 'shore line FAILED — ticket stands; write the IN line by hand');

@@ -184,7 +184,8 @@ export function fakeMcpClient(): FakeMcpClient {
       // Empty/absent block — return a shape parseWholeBlockText handles.
       return '[whole block]\n{}';
     }
-    if (!spindle) {
+    // spindle 0 with no attention names the root and takes the block whole, as bsp-mcp does
+    if (!spindle || (spindle === '0' && args['pscale_attention'] == null)) {
       return `[whole block]\n${JSON.stringify(blocks.get(key), null, 2)}`;
     }
     return '';
@@ -230,6 +231,10 @@ export function fakeMcpClient(): FakeMcpClient {
 // ── fake payment driver ────────────────────────────────────────────────
 
 export type FakeStripeDriver = PaymentDriver & {
+  // PAID DIRECT: connected accounts by id, each naming its handle, and whether Stripe lets it take payments yet
+  accounts: Map<string, { handle: string; ready: boolean }>;
+  links: { account: string; refresh_url: string; return_url: string }[];
+  test: boolean;
   webhookEvents: Map<string, WebhookEvent>;
   createdSessions: CreateCheckoutInput[];
   refunds: CreateRefundInput[];
@@ -246,7 +251,34 @@ export function fakeStripeDriver(): FakeStripeDriver {
   const invoices: CreateInvoiceInput[] = [];
   const lookups = new Map<string, PaidLookup>();
 
+  const accounts = new Map<string, { handle: string; ready: boolean }>();
+  const links: { account: string; refresh_url: string; return_url: string }[] = [];
   const driver: FakeStripeDriver = {
+    accounts,
+    links,
+    test: true,
+    async createAccount(handle: string): Promise<string> {
+      const id = `acct_${accounts.size + 1}${handle}`;
+      accounts.set(id, { handle, ready: false });
+      return id;
+    },
+    async findAccount(handle: string): Promise<string | null> {
+      for (const [id, a] of accounts) if (a.handle.toLowerCase() === handle.toLowerCase()) return id;
+      return null;
+    },
+    async onboardingLink(account: string, refresh_url: string, return_url: string): Promise<string> {
+      links.push({ account, refresh_url, return_url });
+      return `https://connect.stripe.test/setup/${account}`;
+    },
+    async accountState(account: string) {
+      const a = accounts.get(account);
+      if (!a) throw new Error(`No such account: ${account}`);
+      return { ready: a.ready, test: true };
+    },
+    async releaseAccount(account: string): Promise<void> {
+      const a = accounts.get(account);
+      if (a) a.handle = '';
+    },
     webhookEvents,
     createdSessions,
     refunds,

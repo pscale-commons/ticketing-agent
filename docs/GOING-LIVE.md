@@ -219,3 +219,47 @@ write, as the other products already do, and may need Products write for that in
 the dial turns says which. POST `/share/ticket` with `{"buyer_agent_id": "<keeper>", "for": "<a game>"}` as JSON:
 a `checkout_url` back means the key can sell it (leave it unpaid; the session expires on its own and nothing is
 charged); `checkout_creation_failed` means a permission is missing, and the machine's log names the error Stripe gave.
+
+## 11. Tickets paid straight to their makers (December 2026)
+
+A maker connects their own Stripe account once, and a ticket whose law says `· paid to <maker>` is then sold as a
+direct charge on that account, the beach's share taken as the application fee (README, "Paid direct"; the brief is
+`brief:paid-direct` on the beach). Everything below is done in Stripe's **test mode** first; real money waits on the
+keeper's word, after the advice `financial-engine` 5.1 asks for.
+
+**What the keeper sets in Stripe**, in the Dashboard with *Test mode* on, in this order:
+
+1. **Connect, as a platform.** Open *Connect* (or *Connected accounts*) and *Get started*. Asked what you are
+   building, choose the **platform** whose users sell to their own customers (software for sellers), not the
+   marketplace that sells to customers and pays sellers out. Asked how accounts are set up and onboarded, choose
+   **Stripe-hosted onboarding**, and accounts that use the **full Stripe Dashboard**, pay **Stripe's fees
+   themselves**, with **Stripe responsible for negative balances** (the machine asks for exactly this on every account
+   it makes; where the Dashboard offers a different default, this is the one to pick). Charges are **direct
+   charges**: the maker is the seller, and refunds and disputes are theirs.
+2. **The platform profile.** Complete the profile Stripe asks for before any account can be made: what the sellers
+   sell (tickets for games, events and talks, and access to digital things), where they are (the UK first), and how
+   the money flows (direct charges, a small application fee to the platform).
+3. **Onboarding's look.** *Settings → Connect → Branding*: the beach's name, icon and colour, shown to a maker on
+   Stripe's hosted onboarding.
+4. **A second webhook endpoint, for connected accounts.** *Developers → Webhooks → Add endpoint*, choosing events on
+   **Connected accounts** (not "Your account"), URL `https://<machine>/webhook/stripe-connect`, events
+   `checkout.session.completed` and `checkout.session.async_payment_succeeded`. Copy its signing secret into the
+   machine's `STRIPE_CONNECT_WEBHOOK_SECRET`. The existing endpoint for the machine's own account stays as it is.
+5. **The machine's keys.** For the test, a machine running the **test** keys (`sk_test_…`, and both endpoints' test
+   signing secrets). Keep the live machine on its live keys: stand up a second service from the same repo for the
+   test, with its own volume, and point `function:financial-engine` 5 at its `/share/ticket` for the hour of the test.
+   A restricted key needs, beside what the machine already uses, write access to Connect's accounts and account links.
+
+**What a maker does.** On `/tickets` (made, signed in as themselves), *Get paid directly*: the page signs with the
+key their passport publishes (a maker whose passport publishes none is told to publish first) and sends them to
+Stripe's hosted onboarding; back on the page they show as connected, and *ready* once Stripe has checked them. In
+the thing's law, its ticket line gains `· paid to <their handle>` (the maker's side of `/ticket` writes it).
+
+**The acceptance, in test mode** (brief:paid-direct 6): a test maker connects and shows as connected on `/tickets`,
+with no `acct_` anywhere on the beach (`GET /connect/<handle>` says connected and never the id); a second handle's
+signature is refused (`not_your_key`); the maker sets `paid to` and the door names them; with `till:happyseaurchin` 3
+at `money: real` and the law naming the test machine, a test buyer pays with Stripe's test card, and the money stands
+on the connected account's balance with only the fee on the platform's; the ticket opens what its line says; the IN
+line at `ledger:shore-tickets` closes `· paid direct to <maker> · beach £<fee>`; a refund from the maker's own
+dashboard comes from their account; and a law with no `paid to` still goes to the pot. Turn the dial back to
+`money: test` and the law's 5 back to the live machine when it is done.
