@@ -51,7 +51,7 @@ function setup() {
   engine();
   const driver = fakeStripeDriver();
   const mcp = fakeMcpClient();
-  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? `[append @ "https://beach.test/${String(args.block)}" → 4 (slot 4)]` : '[written]'));
+  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? `[append @ "https://beach.test/${String(args.block)}" → slot 4]` : '[written]'));
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }

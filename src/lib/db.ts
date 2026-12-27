@@ -49,6 +49,18 @@ export function openDb(path: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_purchases_paid_at   ON purchases (paid_at);
     CREATE INDEX IF NOT EXISTS idx_purchases_driver_ref ON purchases (driver_ref);
 
+    -- WHAT IS OWED TO THE BEACH (lib/owed.ts): a write a sale or a refund calls for, kept from before it is tried until
+    -- it stands, and tried again until then
+    CREATE TABLE IF NOT EXISTS owed (
+      purchase_id  TEXT NOT NULL,
+      what         TEXT NOT NULL CHECK (what IN ('ticket', 'line', 'revoke', 'back')),
+      body         TEXT NOT NULL DEFAULT '',
+      since        TEXT NOT NULL,
+      next_at      TEXT NOT NULL,
+      tries        INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (purchase_id, what)
+    );
+
     CREATE TABLE IF NOT EXISTS verifier_decisions (
       id              INTEGER PRIMARY KEY AUTOINCREMENT,
       collective      TEXT NOT NULL,

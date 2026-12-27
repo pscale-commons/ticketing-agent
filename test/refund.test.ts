@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
 import { fakeCtx } from './helpers.js';
 import type { PurchaseRow } from '../src/lib/db.js';
+import { owedCount } from '../src/lib/owed.js';
+import { round } from '../src/lib/rounds.js';
 
 const AUTH = { authorization: 'Bearer admin-token' };
 
@@ -148,27 +150,33 @@ test('refund: stripe failure → 502, no row update, no grain write', async () =
   assert.equal(row.status, 'paid');
 });
 
-test('refund: grain revoke failure after stripe success → 502 with stripe_refunded flag, row marked refunded with note', async () => {
+test('refund: grain revoke failure after stripe success → the refund stands, the revocation is owed and made by a later round', async () => {
   const ctx = fakeCtx();
   const id = seedPaid(ctx);
   const mcp = ctx.mcp as ReturnType<typeof import('./helpers.js').fakeMcpClient>;
   // Make bsp writes fail (revoke is a bsp write).
   mcp.setResponse('bsp', () => 'Write rejected: simulated lock failure');
 
-  const res = await createApp(ctx).request(`/admin/refund/${id}`, {
+  const app = createApp(ctx);
+  const res = await app.request(`/admin/refund/${id}`, {
     method: 'POST',
     headers: AUTH,
   });
-  assert.equal(res.status, 502);
-  const body = (await res.json()) as { error: string; stripe_refunded: boolean; refund_id: string };
-  assert.equal(body.error, 'grain_revoke_failed');
-  assert.equal(body.stripe_refunded, true);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { ok: boolean; revoked: boolean; refund_id: string; owed: string[] };
+  assert.deepEqual([body.ok, body.revoked, body.owed], [true, false, ['revoke']]);
   assert.match(body.refund_id, /^re_cs_/);
 
-  // Row marked refunded so we don't double-refund — note records the failure.
+  // Row marked refunded so we don't double-refund.
   const row = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(id) as PurchaseRow;
   assert.equal(row.status, 'refunded');
-  assert.match(row.notes ?? '', /grain revoke failed/);
+  assert.equal((await app.request(`/admin/refund/${id}`, { method: 'POST', headers: AUTH })).status, 400);
+
+  // The beach takes writes again: the same revocation, made as it was first written.
+  mcp.setResponse('bsp', () => '[wrote point @ "1.1"]');
+  await round(ctx, 1, new Date(Date.now() + 2 * 60_000));
+  assert.match(mcp.calls.at(-1)!.args.content as string, /^\[ticket-revoked at=\S+ reason=admin-refund\]$/);
+  assert.equal(owedCount(ctx), 0);
 });
 
 test('refund: stripe driver missing → 500', async () => {

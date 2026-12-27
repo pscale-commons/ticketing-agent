@@ -171,7 +171,7 @@ test('a ticket paid directly is not yet on sale until its maker is connected and
 test('paid direct: a direct charge on the maker\'s account with the beach\'s share as the fee, taken only from that account, written "paid direct" at the shore', async () => {
   const { app, driver, ctx, mcp } = setup();
   mcp.setResponse('bsp', (args: Record<string, unknown>) => {
-    if (args.append) return `[append @ "https://beach.test/${String(args.block)}" → 4 (slot 4)]`;
+    if (args.append) return `[append @ "https://beach.test/${String(args.block)}" → slot 4]`;
     if (String(args.block).startsWith('passport:')) {
       const k = keys[String(args.block).slice(9) as 'ana' | 'ben'];
       return `[whole block]\n${JSON.stringify({ 9: { _: 'keys', 1: b64(k.publicKey) } })}`;

@@ -58,7 +58,7 @@ function setup() {
   engine();
   const driver = fakeStripeDriver();
   const mcp = fakeMcpClient();
-  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? `[append @ "https://beach.test/${String(args.block)}" → 4 (slot 4)]` : '[written]'));
+  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? `[append @ "https://beach.test/${String(args.block)}" → slot 4]` : '[written]'));
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }
@@ -74,12 +74,12 @@ async function pay(app: ReturnType<typeof createApp>, driver: ReturnType<typeof 
 const shoreLines = (mcp: ReturnType<typeof fakeMcpClient>) =>
   mcp.calls.filter((c) => c.name === 'bsp' && c.args.append && c.args.block === 'ledger:shore-tickets').map((c) => (c.args.content as Record<string, string>)._);
 
-test('open play: the form says what a game\'s own ticket opens, its open games, its world and its teams', async () => {
+test('open play: the form says what a game\'s own ticket opens, playing with whoever is there', async () => {
   const { app } = setup();
   GAMES.footy = footy();
   const html = await (await app.request('/share/ticket?for=footy&held_by=Calm-Heron&from=Calm-Heron')).text();
   assert.match(html, /<dt>for<\/dt><dd>footy<\/dd>/);
-  assert.match(html, /open play: its open games, its world and its teams/);
+  assert.match(html, /<dt>opens<\/dt><dd>open play, with whoever’s there, while it lasts<\/dd>/);
   assert.match(html, /value="Calm-Heron"/);
 });
 

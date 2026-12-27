@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 import { openDb } from '../src/lib/db.js';
 import { GiftDriver } from '../src/drivers/gift.js';
 import { ManualDriver } from '../src/drivers/manual.js';
-import type { AgentConfig, AppContext, Env, Product } from '../src/types.js';
+import { newLive, type AgentConfig, type AppContext, type Env, type Product } from '../src/types.js';
 import type {
   CreateCheckoutInput,
   CreateCheckoutResult,
@@ -88,6 +88,7 @@ export function fakeCtx(overrides: FakeCtxOverrides = {}): AppContext {
     stripeDriver: overrides.stripeDriver === undefined ? fakeStripeDriver() : overrides.stripeDriver,
     giftDriver: new GiftDriver(),
     manualDriver: new ManualDriver(),
+    live: newLive(),
   };
 }
 
@@ -228,6 +229,60 @@ export function fakeMcpClient(): FakeMcpClient {
   };
 }
 
+// ── a ledger at the shore, answering as bsp-mcp's router does ──────────
+//
+// Its words are the router's own, read off a local run of it on 27 December
+// 2026: a block founded, a founding refused over one that stands, a line
+// appended under its key ('→ slot 3') or refused under another, and the whole
+// read with how far off each moment is written beside it. `down` is a beach
+// out of reach; `shut` the ledger alone; `loseAnswer` lands the next line and
+// loses the answer to it. Everything else is the fake client above.
+
+export type FakeShore = FakeMcpClient & {
+  lines: Record<string, string>[];
+  founding: string | null;
+  key: string | null;
+  down: boolean;
+  shut: boolean;
+  loseAnswer: boolean;
+};
+
+export function fakeShore(): FakeShore {
+  const inner = fakeMcpClient();
+  const shore: FakeShore = {
+    ...inner,
+    lines: [],
+    founding: null,
+    key: null,
+    down: false,
+    shut: false,
+    loseAnswer: false,
+    async callTool(name, args) {
+      if (shore.down) throw new Error('fetch failed');
+      const block = String(args.block ?? '');
+      if (name !== 'bsp' || !block.startsWith('ledger:')) return inner.callTool(name, args);
+      inner.calls.push({ name, args });
+      if (shore.shut) throw new Error('tools/call bsp failed: 503 Service Unavailable');
+      if (args.append) {
+        if (shore.key && args.secret !== shore.key) return `Append rejected: Beach append rejected: append to "${block}" requires the accumulator secret`;
+        shore.lines.push(args.content as Record<string, string>);
+        if (shore.loseAnswer) { shore.loseAnswer = false; throw new Error('fetch failed'); }
+        return `[append @ "${args.agent_id}/${block}" → slot ${shore.lines.length}]\n[read-back — "${shore.lines.length}" as its next reader receives it]`;
+      }
+      if (args.content !== undefined) {
+        if (shore.key) return `Write rejected: Beach save rejected: position "_" of "${block}" is locked, secret required`;
+        shore.founding = (args.content as { _: string })._;
+        shore.key = String(args.new_lock);
+        return `[wrote block @ ""]\n  ⓘ new: this write created "${block}"\nLock SET at the underscore of ${block}`;
+      }
+      if (!shore.founding) return `Block "${block}" not found at federated host ${args.agent_id}.`;
+      const read = Object.fromEntries(shore.lines.map((l, i) => [String(i + 1), { ...l, 3: `${l['3']} (-2 — just now)` }]));
+      return `[whole block]\n${JSON.stringify({ ...read, _: shore.founding }, null, 2)}\n[here now — you alone]\n\nnow · 2026-12-27T13:46:42Z`;
+    },
+  };
+  return shore;
+}
+
 // ── fake payment driver ────────────────────────────────────────────────
 
 export type FakeStripeDriver = PaymentDriver & {
@@ -240,6 +295,9 @@ export type FakeStripeDriver = PaymentDriver & {
   refunds: CreateRefundInput[];
   invoices: CreateInvoiceInput[];
   lookups: Map<string, PaidLookup>;
+  // what Stripe holds as refunded: a payment, how much of it went back, the checkout it was made at, on which account
+  gone: { payment: string; amount: number; checkout: string; account?: string }[];
+  failNextLook?: Error;
   failNextCheckout?: Error;
   failNextRefund?: Error;
 };
@@ -284,6 +342,18 @@ export function fakeStripeDriver(): FakeStripeDriver {
     refunds,
     invoices,
     lookups,
+    gone: [],
+    async refundsSince(_since: Date, account?: string) {
+      if (driver.failNextLook) {
+        const err = driver.failNextLook;
+        driver.failNextLook = undefined;
+        throw err;
+      }
+      return driver.gone.filter((g) => g.account === account).map(({ payment, amount }) => ({ payment, amount }));
+    },
+    async checkoutOf(payment: string, account?: string) {
+      return driver.gone.find((g) => g.payment === payment && g.account === account)?.checkout ?? null;
+    },
     name: 'stripe',
     async lookupPaid(driver_ref: string): Promise<PaidLookup | null> {
       return lookups.get(driver_ref) ?? null;

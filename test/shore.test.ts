@@ -28,7 +28,7 @@ const TICKET: Product = {
 function setup() {
   const driver = fakeStripeDriver();
   const mcp = fakeMcpClient();
-  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? '[append @ "https://beach.test/ledger:shore-tickets" → 3 (slot 3)]' : '[written]'));
+  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? '[append @ "https://beach.test/ledger:shore-tickets" → slot 3]' : '[written]'));
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }
