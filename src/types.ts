@@ -105,12 +105,12 @@ export interface AppContext {
 
 // What this machine has found out since it started, kept in memory alone
 export type Live = {
-  ledgers: Set<string>;          // the ledgers known to stand at the shore
+  own: Set<string>;              // the blocks known to answer to this machine's own key, and to nobody without it
   refunds_read: string | null;   // when Stripe's refunds were last read, or null while they have not been
   refunds: Map<string, number>;  // each refunded payment already dealt with, and how much of it had gone back
 };
 export function newLive(): Live {
-  return { ledgers: new Set(), refunds_read: null, refunds: new Map() };
+  return { own: new Set(), refunds_read: null, refunds: new Map() };
 }
 
 export type { Env, Logger };

@@ -10,7 +10,7 @@ import { createApp } from '../src/server.js';
 import { StripeDriver } from '../src/drivers/stripe.js';
 import { verifyGift } from '../src/drivers/gift.js';
 import { connectMessage } from '../src/lib/connect.js';
-import { fakeCtx, fakeMcpClient, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { atBeach, fakeBeach, fakeCtx, fakeMcpClient, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { Product } from '../src/types.js';
 
 const ENGINE = 'https://site.test/api/engine';
@@ -47,7 +47,8 @@ const b64 = (u: Uint8Array) => Buffer.from(u).toString('base64');
 function setup() {
   engine();
   const driver = fakeStripeDriver();
-  const mcp = fakeMcpClient();
+  const mcp = fakeBeach(), site = globalThis.fetch;
+  atBeach(mcp, (u) => site(u));
   for (const [h, k] of Object.entries(keys)) mcp.setBlock(BEACH, `passport:${h}`, { _: `${h}'s passport`, 9: { _: 'Published public keys', 1: b64(k.publicKey), 2: 'x25519-half' } });
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   ctx.env.STRIPE_CONNECT_WEBHOOK_SECRET = 'whsec_connect';
@@ -170,14 +171,6 @@ test('a ticket paid directly is not yet on sale until its maker is connected and
 
 test('paid direct: a direct charge on the maker\'s account with the beach\'s share as the fee, taken only from that account, written "paid direct" at the shore', async () => {
   const { app, driver, ctx, mcp } = setup();
-  mcp.setResponse('bsp', (args: Record<string, unknown>) => {
-    if (args.append) return `[append @ "https://beach.test/${String(args.block)}" → slot 4]`;
-    if (String(args.block).startsWith('passport:')) {
-      const k = keys[String(args.block).slice(9) as 'ana' | 'ben'];
-      return `[whole block]\n${JSON.stringify({ 9: { _: 'keys', 1: b64(k.publicKey) } })}`;
-    }
-    return `[wrote point @ "${String(args.spindle ?? '')}"]`;
-  });
   TICKET_LINE = { payee: 'ana' };
   await postJson(app, '/connect', signed('ana'));
   const [account] = [...driver.accounts.keys()];
@@ -207,7 +200,7 @@ test('paid direct: a direct charge on the maker\'s account with the beach\'s sha
   assert.ok(done.pair_id, 'the ticket is issued');
 
   const until = new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10);
-  const shore = mcp.calls.find((c) => c.name === 'bsp' && c.args.append && c.args.block === 'ledger:shore-tickets')!;
+  const shore = mcp.calls.find((c) => c.name === 'bsp' && c.args.append && !c.args.spindle && c.args.block === 'ledger:shore-tickets')!;
   assert.equal((shore.args.content as Record<string, string>)._, `IN — £5 · from cai · for coil · held by cai · until ${until} · paid direct to ana · beach £0.25`);
 
   // a refund from the machine is made on ana's account, where the sale was made

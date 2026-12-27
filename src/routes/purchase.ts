@@ -21,8 +21,8 @@ import type { AppContext, Product } from '../types.js';
 import type { PurchaseRow } from '../lib/db.js';
 import * as rateLimit from '../lib/rate-limit.js';
 import { verifyGift } from '../drivers/gift.js';
-import { issueGrain } from '../lib/issuance.js';
-import { lineWaits } from '../lib/owed.js';
+import { foundLedgers, issueGrain } from '../lib/issuance.js';
+import { inTurn, lineWaits, turnOf } from '../lib/owed.js';
 import { readTerms, soldHere, type Priced, type Use } from '../lib/terms.js';
 import { boundAccount } from '../lib/connect.js';
 
@@ -369,8 +369,14 @@ function renderEmailStep(product: Product, buyer_agent_id: string): string {
 </html>`;
 }
 
-// Said at the door while a line already paid for waits at the shore (lib/owed.ts lineWaits)
-const NOT_NOW = 'A ticket somebody has already paid for is still waiting to be written at the beach, so nothing more is sold until it is. It is tried again every few minutes: come back shortly.';
+// NOTHING IS SOLD THAT COULD NOT BE WRITTEN DOWN: a shore ticket waits for its ledger to be this machine's own
+// (lib/issuance.ts hold), and for any line already paid for to land (lib/owed.ts lineWaits)
+const NOT_NOW = 'The beach\u2019s ledger cannot be written just now, so no ticket is sold until it can. It is tried again every few minutes: come back shortly.';
+async function canWrite(ctx: AppContext, product: Product): Promise<boolean> {
+  if (!product.shore_ledger) return true;
+  if (!ctx.live.own.has(product.shore_ledger)) await foundLedgers(ctx);
+  return ctx.live.own.has(product.shore_ledger) && !lineWaits(ctx, product.id);
+}
 
 function renderStatus(title: string, message: string, productId: string): string {
   return `<!doctype html>
@@ -412,7 +418,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
         ...(product.price.driver === 'stripe' && product.price.terms ? { priced_by: product.price.terms } : {}),
       });
     }
-    if (product.shore_ledger && lineWaits(ctx, product.id)) return c.html(renderStatus('Not just now', NOT_NOW, product.id), 503);
+    if (!(await canWrite(ctx, product))) return c.html(renderStatus('Not just now', NOT_NOW, product.id), 503);
     // a shore ticket's link names its holder, what it is for and who gives it (/ticket on the beach's site)
     const terms = product.shore_ledger ? shoreTermsOf({ for: c.req.query('for'), from: c.req.query('from'), as: c.req.query('as'), kind: c.req.query('kind'), cup: c.req.query('cup') }) : {};
     const prefill = { holder: c.req.query('held_by') ?? '', ...(terms === 'invalid' ? {} : terms) };
@@ -460,7 +466,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
       return c.json({ error: 'rate_limited', reason: decision.reason }, 429);
     }
 
-    if (product.shore_ledger && lineWaits(ctx, product.id)) return c.json({ error: 'not_just_now', note: NOT_NOW }, 503);
+    if (!(await canWrite(ctx, product))) return c.json({ error: 'not_just_now', note: NOT_NOW }, 503);
     // A shore ticket keeps what it is for and who gives it with the purchase, for its line at the shore
     const terms = product.shore_ledger ? shoreTermsOf(body) : {};
     if (terms === 'invalid') return c.json({ error: 'invalid_shore_terms', note: 'for is a thing\'s name, beach or anything; from is a handle; as is makers, players or bringers; kind=cup or cup=<name> go with a game and without as' }, 400);
@@ -691,7 +697,7 @@ async function handleGift(
     .run(purchase_id, product.id, buyer_agent_id, nonce, now.toISOString(), `gift from ${gifter_agent_id}`);
   const purchase = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(purchase_id) as PurchaseRow;
 
-  const result = await issueGrain({ ctx, purchase, product, now });
+  const result = await inTurn(turnOf(buyer_agent_id), () => issueGrain({ ctx, purchase, product, now }));
   if (!result.ok) {
     return c.json({ error: 'grain_issuance_failed', reason: result.reason, purchase_id }, 502);
   }

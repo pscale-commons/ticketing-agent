@@ -3,34 +3,48 @@
 
 import type { AppContext } from '../types.js';
 import type { PurchaseRow } from './db.js';
-import { foundLedgers, issueGrain, noted, sendLine } from './issuance.js';
-import { inTurn, isOwed, owing, putOff, type OwedRow } from './owed.js';
-import { lookForRefunds, revokeTicket, sendBack } from './refund.js';
+import { foundLedgers, issueGrain, noted, tell, writeGrain } from './issuance.js';
+import { inBuyersTurn, isOwed, owing, putOff, struck, type OwedRow } from './owed.js';
+import { endTicket, lookForRefunds, tellBack } from './refund.js';
 
 const EVERY_MS = 60_000;
 
 // `n` counts the rounds from the machine's start: the first, 0, asks Stripe whatever it has sold
 export async function round(ctx: AppContext, n = 0, now = new Date()): Promise<void> {
   await foundLedgers(ctx);
-  for (const o of owing(ctx, now)) await inTurn(o.purchase_id, () => tryOwed(ctx, o, now));
+  for (const o of owing(ctx, now)) await inBuyersTurn(ctx, o.purchase_id, () => tryOwed(ctx, o, now));
   await lookForRefunds(ctx, now, n);
 }
 
 async function tryOwed(ctx: AppContext, o: OwedRow, now: Date): Promise<void> {
   if (!isOwed(ctx, o.purchase_id, o.what)) return; // done, or given back, since the round began
   const row = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(o.purchase_id) as PurchaseRow | undefined;
-  const product = row && ctx.config.products.find((p) => p.id === row.product_id);
-  if (row && product) {
-    if (o.what === 'ticket') {
-      const late = { ...row, notes: noted(row.notes, `issued late, ${now.toISOString()}`) };
-      const r = await issueGrain({ ctx, purchase: late, product, ...(o.body ? { line: o.body } : {}) });
-      if (r.ok) ctx.db.prepare('UPDATE purchases SET notes = ? WHERE id = ?').run(late.notes, row.id);
-    }
-    if (o.what === 'line') await sendLine(ctx, product, row.id, 'line', JSON.parse(o.body), true);
-    if (o.what === 'revoke') await revokeTicket(ctx, row, o.body);
-    if (o.what === 'back') await sendBack(ctx, row, JSON.parse(o.body), true);
+  if (row) {
+    if (o.what === 'ticket') await issueLate(ctx, row, o.body, now);
+    else if (o.what === 'revoke') await endTicket(ctx, row, o.body);
+    else if (o.what === 'line' || o.what === 'seat') await tell(ctx, row.id, o.what, JSON.parse(o.body), true);
+    else await tellBack(ctx, row.id, o.what, JSON.parse(o.body), true);
   }
   if (isOwed(ctx, o.purchase_id, o.what)) putOff(ctx, o, now);
+}
+
+// A sale that got nothing is issued whole; one whose line stood without its grain gets the grain, from when it was paid
+async function issueLate(ctx: AppContext, row: PurchaseRow, line: string, now: Date): Promise<void> {
+  const product = ctx.config.products.find((p) => p.id === row.product_id);
+  if (!product) return;
+  if (row.status === 'paid') {
+    const grain = await writeGrain(ctx, row, product, new Date(row.paid_at ?? now)).catch((err: Error) => {
+      ctx.log.error({ purchase_id: row.id, err: err.message }, 'grain issuance FAILED again; its line at the shore stands without it');
+      return null;
+    });
+    if (!grain) return;
+    ctx.db.prepare('UPDATE purchases SET grain_pair_id = ? WHERE id = ?').run(grain.pair_id, row.id);
+    struck(ctx, row.id, 'ticket');
+    return;
+  }
+  const late = noted(row.notes, `issued late, ${now.toISOString()}`);
+  const r = await issueGrain({ ctx, purchase: { ...row, notes: late }, product, ...(line ? { line } : {}) });
+  if (r.ok) ctx.db.prepare('UPDATE purchases SET notes = ? WHERE id = ?').run(late, row.id);
 }
 
 export type RoundsHandle = { stop: () => void };

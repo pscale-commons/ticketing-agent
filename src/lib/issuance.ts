@@ -14,8 +14,8 @@ import { derivePassphrase } from './grain-passphrase.js';
 import { buildTicket } from './envelope.js';
 import { establish, type GrainAddress } from './grain.js';
 import { deriveCollectivePassphrase } from './audit.js';
-import { parseWholeBlock } from './pscale.js';
-import { owe, struck } from './owed.js';
+import { readBlock } from './pscale.js';
+import { owe, struck, type What } from './owed.js';
 import { randomUUID } from 'node:crypto';
 import type { AppContext, Product } from '../types.js';
 import type { PurchaseRow } from './db.js';
@@ -76,95 +76,97 @@ export type IssueInput = {
 };
 
 export type IssueResult =
-  | { ok: true; pair_id: string; issuer_side: '1' | '2'; envelope: string; registered?: string; shore?: string; seat?: string }
+  // pair_id is null where a shore ticket's grain has not landed: its line opens what it opens, and the grain follows
+  | { ok: true; pair_id: string | null; issuer_side?: '1' | '2'; registered?: string; shore?: string; seat?: string }
   | { ok: false; reason: string };
 
-export async function issueGrain(input: IssueInput): Promise<IssueResult> {
-  const { ctx, purchase, product } = input;
-  const now = input.now ?? new Date();
+// When a purchase's ticket stops, counted from when it was paid
+export function runsUntil(product: Product, purchase: PurchaseRow, paid: Date): string {
+  return ticketExpiry(paid, daysFor(product, saleOf(purchase)));
+}
 
-  const issuer_bare = issuerOf(ctx, product);
-  const buyer_bare = bareAgent(purchase.buyer_agent_id);
-  const passphrase = derivePassphrase(ctx.env.TICKET_AGENT_SECRET, issuer_bare, buyer_bare);
-  const sale = saleOf(purchase), days = daysFor(product, sale);
+// THE GRAIN of a purchase, as of the moment it was paid: written over whatever ticket of the same buyer's stood there.
+// A SLIPPED CAPITAL is met here. Where the beach knows the name under another spelling it refuses the one typed, for
+// good, and says which it knows: the purchase takes that one, since a sale is worth more than a capital letter and the
+// beach's engine reads the two as one name.
+export async function writeGrain(ctx: AppContext, purchase: PurchaseRow, product: Product, paid: Date): Promise<GrainAddress> {
+  const issuer = issuerOf(ctx, product);
   const envelope = buildTicket({
     face: product.face,
     scope: product.scope,
-    expires: ticketExpiry(now, days),
+    expires: runsUntil(product, purchase, paid),
     ...(product.tier ? { tier: product.tier } : {}),
     nonce: purchase.id,
   });
-
+  const reach = (buyer: string): Promise<GrainAddress> => establish({
+    client: ctx.mcp,
+    issuer_agent_id: issuer,
+    buyer_agent_id: buyer,
+    description: `Ticket: ${product.id} for ${buyer}`,
+    envelope,
+    passphrase: derivePassphrase(ctx.env.TICKET_AGENT_SECRET, issuer, buyer),
+  });
   let grain: GrainAddress;
   try {
-    grain = await establish({
-      client: ctx.mcp,
-      issuer_agent_id: issuer_bare,
-      buyer_agent_id: buyer_bare,
-      description: `Ticket: ${product.id} for ${buyer_bare}`,
-      envelope,
-      passphrase,
-    });
+    grain = await reach(bareAgent(purchase.buyer_agent_id));
   } catch (err) {
-    // The sale keeps what was paid, so whoever issues it later writes the true sum; and it is owed, so the rounds do
-    ctx.db
-      .prepare(
-        "UPDATE purchases SET status = 'failed', notes = ?, amount_cents = COALESCE(?, amount_cents), currency = COALESCE(?, currency) WHERE id = ?",
-      )
-      .run(noted(purchase.notes, `grain establish failed: ${(err as Error).message}`), input.amount_cents ?? null, input.currency ?? null, purchase.id);
+    const known = /partner_handle="[^"]*" has no presence at \S+, but "([^"]+)" does/.exec((err as Error).message)?.[1];
+    if (!known) throw err;
+    grain = await reach(known);
+    ctx.log.info({ purchase_id: purchase.id, typed: purchase.buyer_agent_id, known }, 'the beach knows this name by another spelling, and the ticket takes it');
+    ctx.db.prepare('UPDATE purchases SET buyer_agent_id = ? WHERE id = ?').run(known, purchase.id);
+    purchase.buyer_agent_id = known;
+  }
+  ctx.log.info({ purchase_id: purchase.id, product_id: product.id, buyer_agent_id: purchase.buyer_agent_id, pair_id: grain.pair_id, issuer_side: grain.issuer_side, envelope }, 'grain issued');
+  return grain;
+}
+
+export async function issueGrain(input: IssueInput): Promise<IssueResult> {
+  const { ctx, product } = input;
+  const purchase = { ...input.purchase }, now = input.now ?? new Date();
+  let grain: GrainAddress | null = null;
+  try {
+    grain = await writeGrain(ctx, purchase, product, now);
+  } catch (err) {
+    const reason = (err as Error).message;
     owe(ctx, purchase.id, 'ticket', input.line ?? '');
-    ctx.log.error(
-      { purchase_id: purchase.id, product_id: product.id, err: (err as Error).message },
-      'grain issuance FAILED — kept, and tried again each round until it lands',
-    );
-    return { ok: false, reason: (err as Error).message };
+    ctx.log.error({ purchase_id: purchase.id, product_id: product.id, err: reason }, 'grain issuance FAILED — kept, and tried again each round until it lands');
+    // AT THE SHORE the line is what opens, not the grain, so a sale there goes on without it. Anything else waits as
+    // failed, keeping what was paid, so whoever issues it later knows the true sum.
+    if (!product.shore_ledger) {
+      ctx.db
+        .prepare("UPDATE purchases SET status = 'failed', notes = ?, amount_cents = COALESCE(?, amount_cents), currency = COALESCE(?, currency) WHERE id = ?")
+        .run(noted(purchase.notes, `grain establish failed: ${reason}`), input.amount_cents ?? null, input.currency ?? null, purchase.id);
+      return { ok: false, reason };
+    }
   }
 
-  // Paid, and its line at the shore owed, in one step: a machine stopped here still writes the line (lib/owed.ts)
+  // Paid, and what the beach is to be told of it owed, in one step: a machine stopped here still tells it (lib/owed.ts)
   const amount = input.amount_cents ?? purchase.amount_cents ?? undefined;
-  const entry = product.shore_ledger ? shoreEntry(product, purchase, amount ?? 0, now) : null;
+  const line = product.shore_ledger ? lineOf(product, purchase, amount ?? 0, now) : null;
+  const seat = seatOf(product, purchase, now);
   ctx.db.transaction(() => {
     ctx.db
       .prepare(
         `UPDATE purchases
          SET status = 'paid',
              paid_at = ?,
-             grain_pair_id = ?,
+             grain_pair_id = COALESCE(?, grain_pair_id),
              amount_cents = COALESCE(?, amount_cents),
              currency = COALESCE(?, currency)
          WHERE id = ?`,
       )
-      .run(
-        now.toISOString(),
-        grain.pair_id,
-        input.amount_cents ?? null,
-        input.currency ?? null,
-        purchase.id,
-      );
-    struck(ctx, purchase.id, 'ticket');
-    if (entry) owe(ctx, purchase.id, 'line', JSON.stringify(entry));
+      .run(now.toISOString(), grain?.pair_id ?? null, input.amount_cents ?? null, input.currency ?? null, purchase.id);
+    if (grain) struck(ctx, purchase.id, 'ticket');
+    if (line) owe(ctx, purchase.id, 'line', JSON.stringify(line));
+    if (seat) owe(ctx, purchase.id, 'seat', JSON.stringify(seat));
   })();
-  ctx.log.info(
-    {
-      purchase_id: purchase.id,
-      product_id: product.id,
-      buyer_agent_id: purchase.buyer_agent_id,
-      pair_id: grain.pair_id,
-      issuer_side: grain.issuer_side,
-      envelope,
-    },
-    'grain issued',
-  );
   const registered = product.register_buyer
-    ? await registerBuyer(ctx, product, buyer_bare, input.line, now, purchase.id, amount)
+    ? await registerBuyer(ctx, product, bareAgent(purchase.buyer_agent_id), input.line, now, purchase.id, amount)
     : undefined;
-  const shore = entry ? await sendLine(ctx, product, purchase.id, 'line', entry) : undefined;
-  // A SEAT (a ticket whose law opens one): the holder on seats:<thing>, a list only this machine writes
-  const seat = sale.priced?.opens?.kind === 'seat' && sale.shore?.for && /^[a-z0-9][a-z0-9-]{0,63}$/.test(sale.shore.for) &&
-    sale.shore.for !== 'beach' && sale.shore.for !== 'anything'
-    ? await writeSeat(ctx, product, purchase, buyer_bare, sale.shore.for, now, days)
-    : undefined;
-  return { ok: true, pair_id: grain.pair_id, issuer_side: grain.issuer_side, envelope, ...(registered ? { registered } : {}), ...(shore ? { shore } : {}), ...(seat ? { seat } : {}) };
+  const shore = line ? await tell(ctx, purchase.id, 'line', line) : undefined;
+  const seated = seat ? await tell(ctx, purchase.id, 'seat', seat) : undefined;
+  return { ok: true, ...(grain ? { pair_id: grain.pair_id, issuer_side: grain.issuer_side } : { pair_id: null }), ...(registered ? { registered } : {}), ...(shore ? { shore } : {}), ...(seated ? { seat: seated } : {}) };
 }
 
 // A payment the machine holds no pending row for: a subscription's later
@@ -189,7 +191,7 @@ export type PaymentInput = {
 };
 
 export type PaymentResult =
-  | { ok: true; issued: true; purchase_id: string; pair_id: string }
+  | { ok: true; issued: true; purchase_id: string; pair_id: string | null }
   | { ok: true; idempotent: true; purchase_id: string; pair_id: string | null }
   | { ok: true; ignored: string }
   | { ok: true; error: 'grain_issuance_failed'; reason: string };
@@ -269,54 +271,76 @@ async function registerBuyer(
   }
 }
 
-// A LIST ONLY THIS MACHINE WRITES: an ordinary block at the beach, founded
-// latched to a key derived from TICKET_AGENT_SECRET the first time it is
-// needed, and appended to under that key ever after — so no one else can add a
-// line that a keeper would count as a seat. The founding write carries no
-// secret: over a list already latched it is refused and changes nothing, and
-// only where nothing stands does it create the block.
-async function appendToList(
-  ctx: AppContext,
-  product: Product,
-  block: string,
-  declaration: string,
-  purchase_id: string,
-  buyer: string,
-): Promise<string | undefined> {
-  return appendUnderOwnKey(ctx, product, block, { _: declaration },
-    `${product.title ?? product.id} — each entry below is one, in the order they arrived: the name it was bought for, the date, and a line of the buyer's own if they left one; never the amount. Written by the ticket machine alone, under its own key.`,
-    purchase_id, buyer, 'buyer written onto the list', 'list entry FAILED — ticket stands; write it by hand');
-}
-function ownKey(ctx: AppContext, block: string): { beach: string; key: string } {
-  return {
-    beach: ctx.config.agent.beach ?? 'https://beach.happyseaurchin.com',
-    key: deriveCollectivePassphrase(ctx.env.TICKET_AGENT_SECRET, block, 'entry'),
-  };
-}
-async function appendUnderOwnKey(
-  ctx: AppContext,
-  product: Product,
-  block: string,
-  entry: Record<string, string>,
-  founding: string,
-  purchase_id: string,
-  buyer: string,
-  said: string,
-  failed: string,
-): Promise<string | undefined> {
-  const { beach, key } = ownKey(ctx, block);
+// A LIST ONLY THIS MACHINE WRITES (product.list_block): one entry for each buyer, in the order they arrived. An entry
+// that cannot be written is logged for the operator: the ticket stands without it.
+async function appendToList(ctx: AppContext, product: Product, block: string, declaration: string, purchase_id: string, buyer: string): Promise<string | undefined> {
   try {
-    await ctx.mcp.callTool('bsp', { agent_id: beach, block, new_lock: key, content: { _: founding } }).catch(() => '');
-    const text = await ctx.mcp.callTool('bsp', { agent_id: beach, block, append: true, content: entry, secret: key });
-    // the router says where it landed: '→ slot 3' at a block's root, '→ 2.3 (slot 3 …)' beneath a node
-    const m = /→\s*(?:slot\s+)?([0-9][0-9.]*)/.exec(text);
-    if (!m) throw new Error(text.slice(0, 200));
-    ctx.log.info({ purchase_id, product_id: product.id, buyer, address: `${block}:${m[1]}` }, said);
-    return `${block}:${m[1]}`;
+    const at = await appendOwn(ctx, block, { _: declaration },
+      `${product.title ?? product.id} — each entry below is one, in the order they arrived: the name it was bought for, the date, and a line of the buyer's own if they left one; never the amount. Written by the ticket machine alone, under its own key.`);
+    ctx.log.info({ purchase_id, product_id: product.id, buyer, address: at }, 'buyer written onto the list');
+    return at;
   } catch (err) {
-    ctx.log.error({ purchase_id, product_id: product.id, buyer, err: (err as Error).message }, failed);
+    ctx.log.error({ purchase_id, product_id: product.id, buyer, err: (err as Error).message }, 'list entry FAILED — ticket stands; write it by hand');
     return undefined;
   }
+}
+
+// ── a block of the machine's own ───────────────────────────────────────
+// An ordinary block at the beach, latched to a key derived from TICKET_AGENT_SECRET, where a line is worth something: a
+// ledger, a list of seats. Nothing is written in one until it is KNOWN to answer to that key and to nobody without it.
+// The founding carries no secret, so over a block that stands it is refused and changes nothing. Then two appends are
+// tried beneath an address where nothing can stand (the ninth field of the ninth line), which the beach weighs by the
+// key before it looks for the place: with no key it must ask for one, and with this one it must find nothing there.
+const NOWHERE = '9.9';
+export const beachOf = (ctx: AppContext): string => ctx.config.agent.beach ?? 'https://beach.happyseaurchin.com';
+
+async function hold(ctx: AppContext, block: string, founding: string): Promise<string> {
+  const key = deriveCollectivePassphrase(ctx.env.TICKET_AGENT_SECRET, block, 'entry');
+  if (ctx.live.own.has(block)) return key;
+  const ask = (args: Record<string, unknown>): Promise<string> => ctx.mcp.callTool('bsp', { agent_id: beachOf(ctx), block, ...args });
+  const founded = await ask({ new_lock: key, content: { _: founding } });
+  const without = await ask({ append: true, spindle: NOWHERE, content: '-' });
+  const within = await ask({ append: true, spindle: NOWHERE, content: '-', secret: key });
+  if (!/secret required/.test(without) || !/no node at/.test(within)) {
+    throw new Error(`${block} is not held under this machine's own key: ${[founded, without, within].map((t) => t.slice(0, 120)).join(' | ')}`);
+  }
+  ctx.live.own.add(block);
+  ctx.log.info({ block }, /\[wrote\b/.test(founded) ? 'founded, under this machine\'s own key' : 'stands, under this machine\'s own key');
+  return key;
+}
+
+async function appendOwn(ctx: AppContext, block: string, entry: Record<string, string>, founding: string): Promise<string> {
+  const secret = await hold(ctx, block, founding);
+  const text = await ctx.mcp.callTool('bsp', { agent_id: beachOf(ctx), block, append: true, content: entry, secret });
+  // the router says where it landed: '→ slot 3' at a block's root
+  const at = /→\s*(?:slot\s+)?([0-9][0-9.]*)/.exec(text)?.[1];
+  if (!at) throw new Error(text.slice(0, 200));
+  return `${block}:${at}`;
+}
+
+// WHAT THE BEACH IS TOLD: one entry for one of the machine's own blocks, kept as it was composed (owed.body, as JSON)
+export type Telling = { block: string; founding: string; entry: Record<string, string> };
+
+// Told, and struck off what is owed once it stands. Told again, the block is read first: the entry may have landed
+// though its answer was lost, and written twice a sale would be two tickets.
+export async function tell(ctx: AppContext, purchase_id: string, what: What, t: Telling, again = false): Promise<string | undefined> {
+  try {
+    const at = again && (await stands(ctx, t)) ? t.block : await appendOwn(ctx, t.block, t.entry, t.founding);
+    struck(ctx, purchase_id, what);
+    ctx.log.info({ purchase_id, what, address: at }, 'written at the beach');
+    return at;
+  } catch (err) {
+    ctx.log.error({ purchase_id, what, block: t.block, err: (err as Error).message }, 'the beach could not be told — kept, and tried again each round until it stands');
+    return undefined;
+  }
+}
+async function stands(ctx: AppContext, t: Telling): Promise<boolean> {
+  const has = (n: unknown): boolean => {
+    if (!n || typeof n !== 'object') return false;
+    const node = n as Record<string, unknown>;
+    return (node._ === t.entry._ && node['3'] === t.entry['3']) || Object.values(node).some(has);
+  };
+  return has(await readBlock(beachOf(ctx), t.block));
 }
 
 // THE LINE AT THE SHORE (the beach's financial engine, the block financial-engine
@@ -327,10 +351,11 @@ async function appendUnderOwnKey(
 // shares it by the weightings; nothing here holds a balance for anyone.
 //
 // A PAYMENT GIVEN BACK is the same line with a minus sum, closing 'refunded'
-// (function:shore 8: "a mistake is put right by a new line with a minus sum"):
-// every other word is its sale's, so the engine finds the ticket it ends.
+// (function:shore 8: "a mistake is put right by a new line with a minus sum"),
+// and at its 7 the moment of the sale it gives back, which the engine knows that
+// sale by: of two alike, the one refunded is the one that ends.
 export type GivenBack = { at: Date; fee: boolean }; // when, and whether the beach's fee on a direct sale went back too
-export function shoreEntry(product: Product, purchase: PurchaseRow, amount_cents: number, paid: Date, back?: GivenBack): Record<string, string> {
+export function lineOf(product: Product, purchase: PurchaseRow, amount_cents: number, paid: Date, back?: GivenBack): Telling {
   const holder = bareAgent(purchase.buyer_agent_id), minus = back ? '\u2212' : '';
   const sale = saleOf(purchase), terms = sale.shore ?? {};
   // 'beach' keeps the beach itself live (≈), written 'for the beach'; 'as' names one column of what it is for
@@ -346,102 +371,47 @@ export function shoreEntry(product: Product, purchase: PurchaseRow, amount_cents
   const pounds = money(amount_cents);
   // an entry runs until the day after its cup's final, as the cup's page holds it; anything else for its days
   const until = use.startsWith(' · cup ') && sale.priced?.until && /^\d{4}-\d\d-\d\d$/.test(sale.priced.until)
-    ? sale.priced.until : ticketExpiry(paid, daysFor(product, sale)).slice(0, 10);
+    ? sale.priced.until : runsUntil(product, purchase, paid).slice(0, 10);
   // PAID DIRECT (brief:paid-direct 2.4): the sale went straight to its maker's own account, so the line says so and
   // the engine shares none of it; only the fee is the beach's, and only a fee given back comes off
   const d = sale.priced?.direct, fee = Math.max(0, Math.round(Number(d?.fee) || 0));
   const share = !back ? `£${money(fee)}` : back.fee && fee ? `\u2212£${money(fee)}` : '£0';
   const direct = d?.to && /^[A-Za-z0-9_-]{1,32}$/.test(d.to) ? ` · paid direct to ${d.to} · beach ${share}` : '';
   const line = `IN — ${minus}£${pounds} · from ${from} · for ${forWhat} · held by ${holder} · until ${until}${direct}${back ? ' · refunded' : ''}`;
-  return { _: line, '1': from, '3': (back?.at ?? paid).toISOString(), '4': named === 'beach' ? 'the beach' : named, '5': (back ? '-' : '') + pounds, '6': holder };
+  const entry = { _: line, '1': from, '3': (back?.at ?? paid).toISOString(), '4': named === 'beach' ? 'the beach' : named, '5': (back ? '-' : '') + pounds, '6': holder,
+    ...(back ? { '7': paid.toISOString() } : {}) };
+  return { block: product.shore_ledger!, founding: ledgerFounding(product), entry };
 }
 
 function ledgerFounding(product: Product): string {
-  return `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <a thing, a thing · its column, the beach, or anything> · held by <handle> · until <date>'. A payment given back is the same line again with a minus sum, closing 'refunded', and ends its ticket.`;
+  return `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <a thing, a thing · its column, the beach, or anything> · held by <handle> · until <date>', the moment it was paid at its 3. A payment given back is the same line again with a minus sum, closing 'refunded', its 7 the moment of the sale it gives back, and ends that sale's ticket.`;
 }
 
-// THE LEDGER STANDS BEFORE THE FIRST SALE: founded as the machine starts, latched to its own key, rather than by the
-// first line that needs it. Over a ledger that already stands the founding is refused and changes nothing; a beach out
-// of reach is asked again next round.
+// THE LEDGER STANDS BEFORE THE FIRST SALE: founded as the machine starts, and held from then on; until it is, the doors
+// sell nothing it would be written in (routes/purchase.ts). A beach out of reach is asked again next round.
 export async function foundLedgers(ctx: AppContext): Promise<void> {
   for (const product of ctx.config.products) {
-    const block = product.shore_ledger;
-    if (!block || ctx.live.ledgers.has(block)) continue;
-    const { beach, key } = ownKey(ctx, block);
+    if (!product.shore_ledger || ctx.live.own.has(product.shore_ledger)) continue;
     try {
-      const text = await ctx.mcp.callTool('bsp', { agent_id: beach, block, new_lock: key, content: { _: ledgerFounding(product) } });
-      const founded = /\[wrote\b/.test(text);
-      if (!founded && !/\block(ed)?\b/i.test(text)) throw new Error(text.slice(0, 200));
-      ctx.live.ledgers.add(block);
-      ctx.log.info({ block }, founded ? 'the ledger at the shore founded' : 'the ledger at the shore stands');
+      await hold(ctx, product.shore_ledger, ledgerFounding(product));
     } catch (err) {
-      ctx.log.warn({ block, err: (err as Error).message }, 'the ledger at the shore could not be founded yet; tried again next round');
+      ctx.log.error({ product_id: product.id, err: (err as Error).message }, 'the ledger at the shore is not held, so nothing is sold for it; tried again next round');
     }
   }
-}
-
-// One line sent to the shore, and struck off what is owed once it stands. Sent again, the ledger is read first: the
-// line may have landed though its answer was lost, and written twice it would be two tickets.
-export async function sendLine(
-  ctx: AppContext,
-  product: Product,
-  purchase_id: string,
-  what: 'line' | 'back',
-  entry: Record<string, string>,
-  again = false,
-): Promise<string | undefined> {
-  const block = product.shore_ledger;
-  if (!block) return undefined;
-  if (again) {
-    try {
-      if (await stands(ctx, block, entry)) {
-        struck(ctx, purchase_id, what);
-        return block;
-      }
-    } catch (err) {
-      ctx.log.warn({ purchase_id, block, err: (err as Error).message }, 'the ledger could not be read, so its line waits');
-      return undefined;
-    }
-  }
-  const at = await appendUnderOwnKey(ctx, product, block, entry, ledgerFounding(product), purchase_id, entry['6']!,
-    what === 'line' ? 'line written at the shore' : 'refund written at the shore',
-    'shore line FAILED — kept, and tried again each round until it stands');
-  if (at) struck(ctx, purchase_id, what);
-  return at;
-}
-// Whether a line of these words and this moment stands in the ledger already, wherever its slots put it. The router
-// writes beside a moment it reads how far off it is, '2026-12-27T13:44:09.492Z (-2 — just now)', so that is taken off.
-async function stands(ctx: AppContext, block: string, entry: Record<string, string>): Promise<boolean> {
-  const text = await ctx.mcp.callTool('bsp', { agent_id: ownKey(ctx, block).beach, block, spindle: '0' });
-  const root = parseWholeBlock(text);
-  if (!root && !/not found/i.test(text)) throw new Error(text.slice(0, 200));
-  const plain = (v: unknown): string => (typeof v === 'string' ? v.replace(/ \([+\-\u2212]?\d+ \u2014 [^)]*\)/g, '') : '');
-  const has = (n: unknown): boolean => {
-    if (!n || typeof n !== 'object') return false;
-    const node = n as Record<string, unknown>;
-    return (plain(node._) === entry._ && plain(node['3']) === entry['3']) || Object.values(node).some(has);
-  };
-  return has(root);
 }
 
 // A SEAT (the block financial-engine 1.1113: writing, 'a seat on a list only the machine writes'): a ticket whose
-// thing's law opens a seat writes its holder on seats:<thing>, founded latched to this machine's own key the first
-// time and appended to under it ever after, so no one else can add a seat. Whoever keeps the thing reads the list
-// to let the holder write. A list that cannot be written never undoes the ticket.
-async function writeSeat(
-  ctx: AppContext,
-  product: Product,
-  purchase: PurchaseRow,
-  holder: string,
-  thing: string,
-  now: Date,
-  days: number,
-): Promise<string | undefined> {
-  const until = ticketExpiry(now, days).slice(0, 10);
-  const date = now.toISOString().slice(0, 10);
-  return appendUnderOwnKey(ctx, product, `seats:${thing}`, { _: `${holder} — ${date} · until ${until}`, '1': holder, '3': now.toISOString() },
-    `THE SEATS of ${thing}: one line for each ticket its law sells that opens a seat, '<handle> — <date> · until <date>', appended by the ticket machine alone under its own key and never rewritten, so no one else can add one. Whoever keeps ${thing} reads it to let a holder write while their seat lasts.`,
-    purchase.id, holder, 'seat written', 'seat FAILED — ticket stands; write the seat by hand');
+// thing's law opens a seat writes its holder on seats:<thing>, a block of this machine's own, so no one else can add
+// one. Whoever keeps the thing reads the list to let the holder write; a payment given back is said there too.
+export function seatOf(product: Product, purchase: PurchaseRow, paid: Date, back?: Date): Telling | null {
+  const sale = saleOf(purchase), thing = sale.shore?.for ?? '';
+  if (sale.priced?.opens?.kind !== 'seat' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(thing) || thing === 'beach' || thing === 'anything') return null;
+  const holder = bareAgent(purchase.buyer_agent_id), at = back ?? paid;
+  return {
+    block: `seats:${thing}`,
+    founding: `THE SEATS of ${thing}: one line for each ticket its law sells that opens a seat, '<handle> — <date> · until <date>', appended by the ticket machine alone under its own key and never rewritten, so no one else can add one; a seat given back is a line saying so, '<handle> — <date> · given back · until <date>'. Whoever keeps ${thing} reads it to let a holder write while their seat lasts.`,
+    entry: { _: `${holder} — ${at.toISOString().slice(0, 10)}${back ? ' · given back' : ''} · until ${runsUntil(product, purchase, paid).slice(0, 10)}`, '1': holder, '3': at.toISOString() },
+  };
 }
 
 // The place-value of a sum's first digit, in whole pounds: £50 → 1, £500 → 2,

@@ -13,7 +13,7 @@ import type { AppContext } from '../types.js';
 import type { PurchaseRow } from '../lib/db.js';
 import * as rateLimit from '../lib/rate-limit.js';
 import { issueGrain, issueForPayment, directOf, noted } from '../lib/issuance.js';
-import { inTurn } from '../lib/owed.js';
+import { inBuyersTurn, inTurn, turnOf } from '../lib/owed.js';
 import { takeBack } from '../lib/refund.js';
 
 function nowIso(now: Date): string {
@@ -73,7 +73,7 @@ export function adminRoutes(ctx: AppContext): Hono {
   //   * `rate_limited` and `failed` were paid and got no ticket: the money alone.
   //
   // Body (optional): { "reason": "<short>" } — appears in the [ticket-revoked] envelope.
-  app.post('/refund/:id', (c) => inTurn(c.req.param('id'), async () => {
+  app.post('/refund/:id', (c) => inBuyersTurn(ctx, c.req.param('id'), async () => {
     const purchase_id = c.req.param('id');
     const row = ctx.db
       .prepare('SELECT * FROM purchases WHERE id = ?')
@@ -192,7 +192,7 @@ export function adminRoutes(ctx: AppContext): Hono {
     const ref = c.req.param('id');
     const known = (ctx.db.prepare('SELECT id FROM purchases WHERE id = ?').get(ref) ??
       ctx.db.prepare("SELECT id FROM purchases WHERE driver = 'stripe' AND driver_ref = ?").get(ref)) as { id: string } | undefined;
-    return known ? inTurn(known.id, () => reissue(c, known.id)) : inTurn(ref, () => reissueFromStripe(c, ref));
+    return known ? inBuyersTurn(ctx, known.id, () => reissue(c, known.id)) : reissueFromStripe(c, ref);
   });
 
   async function reissue(c: Context, purchase_id: string): Promise<Response> {
@@ -226,18 +226,19 @@ export function adminRoutes(ctx: AppContext): Hono {
     }
     if (!found) return c.json({ error: 'not_found' }, 404);
     if (!found.paid) return c.json({ error: 'not_paid' }, 400);
-    if (!found.buyer_agent_id) return c.json({ error: 'no_beach_handle' }, 400);
+    const buyer_agent_id = found.buyer_agent_id;
+    if (!buyer_agent_id) return c.json({ error: 'no_beach_handle' }, 400);
     const body = (await c.req.json().catch(() => ({}))) as { notes?: unknown };
-    const r = await issueForPayment(ctx, {
+    const r = await inTurn(turnOf(buyer_agent_id), () => issueForPayment(ctx, {
       ...(found.purchase_id ? { purchase_id: found.purchase_id } : {}),
       driver_ref: ref,
       product_id: found.product_id,
-      buyer_agent_id: found.buyer_agent_id,
+      buyer_agent_id,
       amount_cents: found.amount_cents,
       currency: found.currency,
       note: `reissued ${nowIso(new Date())} from Stripe ${ref}` +
         (typeof body.notes === 'string' && body.notes ? ` — ${body.notes}` : ''),
-    });
+    }));
     if ('ignored' in r) return c.json({ error: r.ignored }, 400);
     if ('error' in r) return c.json(r, 502);
     ctx.log.info({ ref, purchase_id: r.purchase_id, pair_id: r.pair_id }, 'admin/reissue: ticket written from Stripe');
@@ -246,7 +247,7 @@ export function adminRoutes(ctx: AppContext): Hono {
 
   // POST /admin/mark-paid/:id — operator confirms a manual (bank transfer)
   // payment and the agent issues the grain. Body (optional): { "notes": "..." }.
-  app.post('/mark-paid/:id', (c) => inTurn(c.req.param('id'), async () => {
+  app.post('/mark-paid/:id', (c) => inBuyersTurn(ctx, c.req.param('id'), async () => {
     const purchase_id = c.req.param('id');
     const row = ctx.db
       .prepare('SELECT * FROM purchases WHERE id = ?')

@@ -137,7 +137,7 @@ products:
                                    # place in that cup, at the entry its maker set, until the day
                                    # after its final), written '· a cup' or '· cup <name>'. A payment
                                    # given back is its line again with a minus sum, '· refunded'. The
-                                   # ledger is founded as the machine starts, before any sale
+                                   # ledger is founded as the machine starts, and sold for once held
     price:
       driver: stripe
       terms: https://example.com/api/engine   # THE LAW'S PRICE: no Stripe price at all — each ticket
@@ -184,7 +184,7 @@ verifier:
 - `POST /webhook/stripe-connect` — the same, for events on makers' connected accounts (a direct sale), signed with `STRIPE_CONNECT_WEBHOOK_SECRET`; a sale completes only from the account it was made on.
 - `GET /connect/:handle` — open to anyone, from any page: `{ handle, connected, ready, test, dashboard? }`. Never the account id.
 - `POST /connect` — `{ handle, issued_at, nonce, signature, stop?, back }`, signed by the handle's own key (see "Paid direct"); answers `{ url, ready }` (Stripe's hosted onboarding, or the maker's dashboard once ready) or, with `stop: true`, `{ stopped }`.
-- `GET /health` — agent identity + product count; `ledgers`, the shore ledgers known to stand; `owed`, how many writes the beach has yet to take; and `refunds_read`, when Stripe's refunds were last read (`null`: not yet, or the key may not read them).
+- `GET /health` — agent identity + product count; `ledgers`, the shore ledgers this machine holds under its own key; `owed`, how many writes the beach has yet to take; and `refunds_read`, when Stripe's refunds were last read (`null`: not yet, or the key may not read them).
 
 ### Admin (require `Authorization: Bearer <ADMIN_TOKEN>`)
 
@@ -206,22 +206,31 @@ A recurring price makes the checkout a **subscription**: the first period is iss
 
 ### Money given back
 
-A refund ends what was bought, however it is made: `POST /admin/refund/:id`, Stripe's own Dashboard or app, or a maker's dashboard for a sale paid to them directly. The purchase is marked `refunded` once; a `[ticket-revoked]` envelope goes to `<issuer-side>.1` of the grain (unless a later ticket of the same buyer stands on it), which the verifier picks up on its next tick; and a product with a `shore_ledger` writes its sale's own line there again with a minus sum:
+A refund ends what was bought, however it is made: `POST /admin/refund/:id`, Stripe's own Dashboard or app, or a maker's dashboard for a sale paid to them directly. The purchase is marked `refunded` once, and then:
 
-```
-IN — £1 · from ana · for football · held by ana · until 2027-01-26
-IN — −£1 · from ana · for football · held by ana · until 2027-01-26 · refunded
-```
+- **On the grain.** One grain stands between the machine and each buyer, and each ticket of theirs is written there over the last. The grain is read first: where it carries another purchase's ticket nothing is touched; where the buyer holds another ticket that is paid for and still running, that one is written back; only where they hold none does a `[ticket-revoked]` envelope go to `<issuer-side>.1`, which the verifier picks up on its next tick.
+- **At the shore**, for a product with a `shore_ledger`, the sale's own line again with a minus sum, and at its 7 the moment of the sale it gives back, which the beach's engine reads as that ticket ended and its money gone:
 
-which the beach's engine reads as that ticket ended and its money gone back. A sale that never got its ticket is not issued once it is refunded.
+  ```
+  IN — £1 · from ana · for football · held by ana · until 2027-01-26
+  IN — −£1 · from ana · for football · held by ana · until 2027-01-26 · refunded
+  ```
+- **On `seats:<thing>`**, where its law opened a seat, a line saying the seat is given back. A name a `register_buyer` product wrote on its list stays there, for whoever keeps the list.
 
-**Refunds made in Stripe** never pass through this machine, so it asks: it reads the refunds of the last 180 days on its own account and on each maker's account it has sold on, every minute for an hour after a sale there, every ten minutes for two days, and hourly after that. Nothing need be set up in Stripe, but a **restricted key** needs the `charge_read` permission; `/health` shows `refunds_read` once it has read them. Where a webhook endpoint also sends `charge.refunded` or `refund.created`, the machine asks at that moment too. A refund of **part** of a payment leaves the ticket standing and is only logged. Subscriptions and invoices are refunded through `/admin/refund`.
+A sale that never got its ticket is not issued once it is refunded.
+
+**Refunds made in Stripe** never pass through this machine, so it asks: it reads the refunds of the last 180 days on its own account and on each maker's account it has sold on, every minute for an hour after a sale there, every ten minutes for two days, and hourly after that. Nothing need be set up in Stripe, but a **restricted key** needs the `charge_read` permission; `/health` shows `refunds_read` once it has read them. Where a webhook endpoint also sends `charge.refunded` or `refund.created`, the machine asks at that moment too. A refund of **part** of a payment leaves the ticket standing and is only logged, and nothing here brings a ticket back where a refund later fails at Stripe. Subscriptions and invoices are refunded through `/admin/refund`.
 
 On a direct sale `/admin/refund` gives the beach's fee back with the money (`· beach −£0.25`); a refund the maker makes in their own dashboard leaves it with the beach (`· beach £0`).
 
 ### What the beach has yet to take
 
-A ticket paid for, its line at the shore, a refund's revocation and its line: each is kept in the `owed` table before it is tried and struck off once it stands, so a beach out of reach at that moment, or a machine stopped halfway, only makes it late. The rounds try again a minute later, then after two minutes, four, eight, up to once an hour, until it is done. A line sent again is looked for in the ledger first, so it is never written twice. While a shore line already paid for has failed twice, that product sells nothing more: its form says so and says to come back. (A buyers' list or a seat that could not be written is still only logged, for the operator to write.)
+A ticket paid for, its line at the shore and its seat, and what a refund calls for on each: each is kept in the `owed` table before it is tried and struck off once it stands, so a beach out of reach at that moment, or a machine stopped halfway, only makes it late. The rounds try again a minute later, then after two minutes, four, eight, up to once an hour, until it is done. An entry sent again is looked for in its block first, read from the beach itself, so it is never written twice. (A buyers' list that could not be written is still only logged, for the operator to write; and a sale that failed before December 2026 waits for `/admin/reissue`.)
+
+- **At the shore the line is what opens, not the grain**, so a sale there goes on where its grain is refused, and the grain follows when it can.
+- **A block of the machine's own** (a shore ledger, a list, a thing's seats) is written in only once it is known to answer to a key derived from `TICKET_AGENT_SECRET` and to nobody without it. It is founded under that key, and two appends beneath an address where nothing can stand prove it, writing nothing.
+- **Nothing is sold that could not be written down.** Until its ledger is held, or while a line already paid for has failed twice, a shore ticket's form says to come back and no checkout is opened. `/health` names the ledgers that are held.
+- **A slipped capital** (`Ana`, where the beach knows `ana`) is met by taking the name the beach knows, since the beach refuses the other for good.
 
 ### Paid direct (Stripe Connect)
 

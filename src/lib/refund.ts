@@ -1,31 +1,32 @@
 // MONEY GIVEN BACK ends what it bought, however it went back: POST /admin/refund, Stripe's own Dashboard or app, a
 // maker's dashboard for a sale paid to them directly. The purchase is marked refunded once, and what that calls for is
-// owed to the beach in the same step (lib/owed.ts): the ticket's grain revoked, and at the shore the sale's own line
-// again with a minus sum, which the beach's engine reads as that ticket ended and its money gone back.
+// owed to the beach in the same step (lib/owed.ts): its ticket ended on the grain; at the shore its own line again with
+// a minus sum, which the beach's engine reads as that ticket ended and its money gone back; and its seat, if it had one.
 
 import type { AppContext, Product } from '../types.js';
 import type { PurchaseRow } from './db.js';
-import { buildRevoked } from './envelope.js';
-import { determineSide, revoke } from './grain.js';
+import { buildRevoked, isParseError, parseEnvelope } from './envelope.js';
+import { pairOf, revoke, viewGrain } from './grain.js';
 import { derivePassphrase } from './grain-passphrase.js';
-import { bareAgent, directOf, issuerOf, noted, sendLine, shoreEntry } from './issuance.js';
-import { inTurn, isOwed, owe, struck } from './owed.js';
+import { bareAgent, beachOf, directOf, issuerOf, lineOf, noted, runsUntil, seatOf, tell, writeGrain, type Telling } from './issuance.js';
+import { inBuyersTurn, inTurn, isOwed, owe, struck, waits, type What } from './owed.js';
+import { readBlock } from './pscale.js';
 
-const nowIso = (at: Date): string => at.toISOString().replace(/\.\d+Z$/, 'Z');
 const productOf = (ctx: AppContext, row: PurchaseRow): Product | undefined => ctx.config.products.find((p) => p.id === row.product_id);
 
-export type TakenBack = { revoked: boolean; shore?: string; owed: string[] };
+export type TakenBack = { revoked: boolean; shore?: string; owed: What[] };
 
-// Called in the purchase's own turn, once the money has gone back. Null where it was marked refunded already.
+// Called in the buyer's turn, once the money has gone back. Null where it was marked refunded already.
 export async function takeBack(
   ctx: AppContext,
   row: PurchaseRow,
   o: { reason: string; note: string; fee_back: boolean; now?: Date },
 ): Promise<TakenBack | null> {
-  const now = o.now ?? new Date(), product = productOf(ctx, row), sold = row.status === 'paid';
-  const revocation = sold && row.grain_pair_id ? buildRevoked({ at: nowIso(now), reason: o.reason }) : null;
-  const line = sold && product?.shore_ledger && row.paid_at && (row.amount_cents ?? 0) > 0
-    ? shoreEntry(product, row, row.amount_cents!, new Date(row.paid_at), { at: now, fee: o.fee_back }) : null;
+  const now = o.now ?? new Date(), product = productOf(ctx, row), sold = row.status === 'paid', paid = new Date(row.paid_at ?? now);
+  // a failed sale may have its grain all the same, landed though the answer was lost
+  const revocation = sold || row.status === 'failed' ? buildRevoked({ at: now.toISOString().replace(/\.\d+Z$/, 'Z'), reason: o.reason }) : null;
+  const line = sold && product?.shore_ledger && (row.amount_cents ?? 0) > 0 ? lineOf(product, row, row.amount_cents!, paid, { at: now, fee: o.fee_back }) : null;
+  const seat = sold && product ? seatOf(product, row, paid, now) : null;
 
   const took = ctx.db.transaction(() => {
     const marked = ctx.db
@@ -35,49 +36,65 @@ export async function takeBack(
     struck(ctx, row.id, 'ticket'); // a ticket that never landed is not issued now
     if (revocation) owe(ctx, row.id, 'revoke', revocation);
     if (line) owe(ctx, row.id, 'back', JSON.stringify(line));
+    if (seat) owe(ctx, row.id, 'unseat', JSON.stringify(seat));
     return true;
   })();
   if (!took) return null;
 
-  const revoked = revocation ? await revokeTicket(ctx, row, revocation) : false;
-  const shore = line ? await sendBack(ctx, row, line) : undefined;
-  const owed = (['line', 'revoke', 'back'] as const).filter((w) => isOwed(ctx, row.id, w));
+  const revoked = revocation ? await endTicket(ctx, row, revocation) : false;
+  const shore = line ? await tellBack(ctx, row.id, 'back', line) : undefined;
+  if (seat) await tellBack(ctx, row.id, 'unseat', seat);
+  // what this machine cannot take back by itself is said to whoever runs it
+  if (sold && !product) ctx.log.error({ purchase_id: row.id, product_id: row.product_id }, 'REFUNDED, but its product is no longer in the config: if it wrote a line at the shore, write its minus line by hand');
+  if (sold && product?.register_buyer) ctx.log.warn({ purchase_id: row.id, product_id: row.product_id }, 'refunded; its name stays on the list its sale wrote it on, for whoever keeps the list');
+  const owed = (['line', 'seat', 'revoke', 'back', 'unseat'] as const).filter((w) => isOwed(ctx, row.id, w));
   ctx.log.info({ purchase_id: row.id, product_id: row.product_id, buyer_agent_id: row.buyer_agent_id, reason: o.reason, revoked, shore, owed }, 'refunded');
   return { revoked, ...(shore ? { shore } : {}), owed };
 }
 
-export async function revokeTicket(ctx: AppContext, row: PurchaseRow, revocation: string): Promise<boolean> {
-  // One grain stands between the machine and each buyer, and a later ticket of theirs is written over it: that one stays
-  const later = ctx.db
-    .prepare("SELECT 1 FROM purchases WHERE grain_pair_id = ? AND status = 'paid' AND id != ? AND paid_at > ?")
-    .get(row.grain_pair_id, row.id, row.paid_at ?? '');
-  if (later) {
-    struck(ctx, row.id, 'revoke');
-    return false;
-  }
-  const product = productOf(ctx, row);
-  const issuer = product ? issuerOf(ctx, product) : bareAgent(ctx.config.agent.id), buyer = bareAgent(row.buyer_agent_id);
+// A line that ends another is told after it: a sale whose own line still waits is written first
+export async function tellBack(ctx: AppContext, purchase_id: string, what: 'back' | 'unseat', t: Telling, again = false): Promise<string | undefined> {
+  return waits(ctx, purchase_id, what) ? undefined : tell(ctx, purchase_id, what, t, again);
+}
+
+// THE TICKET ENDED ON ITS GRAIN. One grain stands between the machine and each buyer, and each ticket of theirs is
+// written there over the last. So the grain is read first, as the beach holds it: where it carries another purchase's
+// ticket there is nothing to end. Where it carries this one, and they hold another still paid for and running, that one
+// is written back; only where they hold none is the grain revoked. True where it was.
+export async function endTicket(ctx: AppContext, row: PurchaseRow, revocation: string): Promise<boolean> {
+  const buyer = bareAgent(row.buyer_agent_id), product = productOf(ctx, row);
+  let revoked = false;
   try {
-    await revoke({
-      client: ctx.mcp,
-      pair_id: row.grain_pair_id!,
-      issuer_side: determineSide(issuer, buyer),
-      passphrase: derivePassphrase(ctx.env.TICKET_AGENT_SECRET, issuer, buyer),
-      revocation,
-    });
+    const pair = row.grain_pair_id ?? (product ? await pairOf(ctx.mcp, issuerOf(ctx, product), buyer) : null);
+    const grain = viewGrain((pair && (await readBlock(beachOf(ctx), `grain:${pair}`))) || {});
+    const mine = (who: string | null): boolean => (product ? who === issuerOf(ctx, product) : !!who && who.toLowerCase() !== buyer.toLowerCase());
+    const side = (['1', '2'] as const).find((s) => mine(grain.agents[s]));
+    const ticket = parseEnvelope((side && grain.sides[side].envelope) ?? '');
+    if (pair && side && !isParseError(ticket) && ticket.kind === 'ticket' && ticket.nonce === row.id) {
+      const other = stillRunning(ctx, row, pair);
+      if (other) await writeGrain(ctx, other.row, other.product, new Date(other.row.paid_at!));
+      else {
+        await revoke({ client: ctx.mcp, pair_id: pair, issuer_side: side, passphrase: derivePassphrase(ctx.env.TICKET_AGENT_SECRET, grain.agents[side]!, buyer), revocation });
+        revoked = true;
+      }
+    }
   } catch (err) {
     ctx.log.error({ purchase_id: row.id, pair_id: row.grain_pair_id, err: (err as Error).message }, 'grain revoke FAILED — the refund stands; kept, and tried again each round');
     return false;
   }
   struck(ctx, row.id, 'revoke');
-  return true;
+  return revoked;
 }
-
-// The refund's line, after its sale's: a sale whose own line still waits is written first
-export async function sendBack(ctx: AppContext, row: PurchaseRow, line: Record<string, string>, again = false): Promise<string | undefined> {
-  const product = productOf(ctx, row);
-  if (!product || isOwed(ctx, row.id, 'line')) return undefined;
-  return sendLine(ctx, product, row.id, 'back', line, again);
+// The latest other ticket this buyer holds on the same grain, paid for and not yet run out
+function stillRunning(ctx: AppContext, row: PurchaseRow, pair: string): { row: PurchaseRow; product: Product } | null {
+  const others = ctx.db
+    .prepare("SELECT * FROM purchases WHERE grain_pair_id = ? AND status = 'paid' AND id != ? ORDER BY paid_at DESC")
+    .all(pair, row.id) as PurchaseRow[];
+  for (const other of others) {
+    const product = productOf(ctx, other);
+    if (product && other.paid_at && runsUntil(product, other, new Date(other.paid_at)) > new Date().toISOString()) return { row: other, product };
+  }
+  return null;
 }
 
 // HEARD FROM STRIPE ITSELF: a refund made in the Dashboard, or in Stripe's app, never passes through this machine, and
@@ -115,7 +132,7 @@ export function lookForRefunds(ctx: AppContext, now = new Date(), n = 0): Promis
           if (ctx.live.refunds.get(payment) === amount) continue;
           const ref = await stripe.checkoutOf(payment, account);
           const sale = ref && (ctx.db.prepare("SELECT id FROM purchases WHERE driver = 'stripe' AND driver_ref = ?").get(ref) as { id: string } | undefined);
-          if (sale) await inTurn(sale.id, () => hear(ctx, sale.id, amount, now));
+          if (sale) await inBuyersTurn(ctx, sale.id, () => hear(ctx, sale.id, amount, now));
           ctx.live.refunds.set(payment, amount);
         }
         if (!account) ctx.live.refunds_read = now.toISOString();
@@ -129,8 +146,10 @@ export function lookForRefunds(ctx: AppContext, now = new Date(), n = 0): Promis
 async function hear(ctx: AppContext, id: string, amount: number, now: Date): Promise<void> {
   const row = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(id) as PurchaseRow;
   if (row.status === 'refunded') return;
-  if (amount < (row.amount_cents ?? 0)) {
-    ctx.log.warn({ purchase_id: id, amount, of: row.amount_cents }, 'PART of a payment went back: its ticket stands, and the shore still counts the whole sum');
+  // a sale this machine was never told the sum of is asked of Stripe, never taken as given back whole
+  const paid = row.amount_cents ?? (await ctx.stripeDriver!.lookupPaid?.(row.driver_ref!, directOf(row)?.account))?.amount_cents;
+  if (!paid || amount < paid) {
+    ctx.log.warn({ purchase_id: id, amount, of: paid }, 'PART of a payment went back, or its whole is not known: its ticket stands, and the shore still counts the whole sum');
     return;
   }
   // on a maker's own account Stripe leaves the beach its fee unless the platform gives it back (/admin/refund does)

@@ -10,8 +10,8 @@ import { owedCount } from './lib/owed.js';
 export function createApp(ctx: AppContext): Hono {
   const app = new Hono();
 
-  // Beside who it is, what an operator would ask of it: the ledgers that stand
-  // at the shore, how much it still owes the beach, and when it last read what
+  // Beside who it is, what an operator would ask of it: the shore's ledgers it
+  // holds, how much it still owes the beach, and when it last read what
   // Stripe has given back (null: not yet, or it cannot).
   app.get('/health', (c) =>
     c.json({
@@ -19,7 +19,7 @@ export function createApp(ctx: AppContext): Hono {
       agent_id: ctx.config.agent.id,
       products: ctx.config.products.length,
       version: '0.1.0',
-      ledgers: [...ctx.live.ledgers],
+      ledgers: ctx.config.products.flatMap((p) => (p.shore_ledger && ctx.live.own.has(p.shore_ledger) ? [p.shore_ledger] : [])),
       owed: owedCount(ctx),
       refunds_read: ctx.live.refunds_read,
     }),

@@ -162,6 +162,21 @@ export function parseWholeBlock(text: string): Record<string, unknown> | null {
   return null;
 }
 
+// A PUBLIC BLOCK AS THE BEACH HOLDS IT, read over plain HTTP rather than through bsp-mcp: the router refuses a whole
+// read past 30,000 characters, writes beside each moment how far off it is, and gives a failure as words that can pass
+// for a block. Null where none of that name stands; a beach that cannot say throws.
+export async function readBlock(beach: string, block: string): Promise<Record<string, unknown> | null> {
+  const r = await fetch(`${beach.replace(/\/+$/, '')}/.well-known/pscale-beach?block=${encodeURIComponent(block)}`, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`the beach answered ${r.status} for ${block}`);
+  const j = (await r.json()) as unknown;
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`the beach gave no block for ${block}`);
+  return j as Record<string, unknown>;
+}
+
 // SSE responses come as `data: {json}\n\n`. The bsp-mcp server uses plain JSON
 // for tools/call by default but advertises SSE acceptance, so handle both.
 async function readJsonOrEvent(res: Response): Promise<{ result?: any; error?: { code: number; message: string } }> {

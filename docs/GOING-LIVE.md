@@ -174,7 +174,8 @@ it's easy to violate without realising.
 ## 9. Operations
 
 - **Refund**: in Stripe, as you would any payment (*Payments* → the payment → *Refund*), or `POST /admin/refund/<purchase_id>` `{ reason }`. Either way the ticket ends: a `[ticket-revoked]` write to the grain (the verifier emits `[ticket-rejected reason=revoked]` on its next tick) and, for the shore's ticket, its line again with a minus sum. One made in Stripe is heard within a minute or two for an hour after the sale, within ten minutes for two days, and within the hour after that. Check first that `GET /health` shows a `refunds_read`: `null` means the key may not read refunds (a restricted key needs `charge_read`).
-- **A sale the beach missed**: nothing to do. It is kept with what was paid and made again until it lands; `GET /health` counts what is `owed`, `GET /admin/purchases?status=failed` lists the sales, and `/admin/reissue/<purchase_id>` does one now.
+- **A sale the beach missed** is kept with what was paid and made again until it lands. `GET /health` counts what is `owed`; if that has not come down in an hour or two, `GET /admin/purchases` and the machine's log say which sale and why, and `/admin/reissue/<purchase_id>` tries a failed one now.
+- **"Not just now" at the ticket's form**: the machine cannot write its ledger, and sells nothing for it until it can. `GET /health` leaves that ledger out of `ledgers`, and the log says what the beach answered.
 - **Rate limits**: per-product hour/day caps (`§3.9`); cap-hit logs high-severity and (if `RATE_LIMIT_WEBHOOK` set) POSTs. Buyers are NOT auto-refunded on cap-hit — operator decides.
 - **Audit log**: public, append-only, one `sed:<agent-bare>-audit-<yyyy-mm>` collective per month. Write-only from our side; for external observers.
 
@@ -212,7 +213,7 @@ in this order:
    Deploy the current `main` with it (the config as a file, or whole in `TICKET_AGENT_CONFIG_YAML`). Check:
    `GET /share/ticket?for=football` answers 409 "takes no money yet" while the law still says `test` — the product
    stands and reads the law. `GET /health` names `ledger:shore-tickets` among its `ledgers`: the machine founded it as it
-   started, under its own key, and `<beach>/.well-known/pscale-beach?block=ledger:shore-tickets` shows its opening words
+   started and holds it under its own key, and `<beach>/.well-known/pscale-beach?block=ledger:shore-tickets` shows its opening words
    and no line. Do this before step 3, so no sale comes before its ledger.
 2. **The law names the machine.** `function:financial-engine` 5 says `· https://<machine>/share/ticket` where it said
    `· test` (the beach's terms, read by the engine on every call; no deploy).

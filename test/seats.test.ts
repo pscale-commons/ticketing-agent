@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
-import { fakeCtx, fakeMcpClient, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { fakeBeach, fakeCtx, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { PurchaseRow } from '../src/lib/db.js';
 import type { Product } from '../src/types.js';
 
@@ -27,9 +27,8 @@ const SEAT: Product = {
 
 function setup() {
   const driver = fakeStripeDriver();
-  const mcp = fakeMcpClient();
+  const mcp = fakeBeach();
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, SEAT] });
-  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? '[append @ "https://beach.test/seats:brackenfoot" → slot 1]' : '[written]'));
   return { ctx, app: createApp(ctx), driver, mcp };
 }
 
@@ -54,7 +53,7 @@ test('seats: a paid seat is appended to the list this machine alone writes, neve
   assert.equal(mcp.calls.filter((c) => c.name === 'pscale_settle').length, 0);
   const writes = mcp.calls.filter((c) => c.name === 'bsp' && c.args.block === 'seats:brackenfoot');
   const found = writes.find((c) => c.args.new_lock)!;
-  const append = writes.find((c) => c.args.append)!;
+  const append = writes.find((c) => c.args.append && !c.args.spindle)!;
   assert.ok(found && !found.args.secret, 'the founding write carries no secret, so over a latched list it changes nothing');
   assert.equal(append.args.secret, found.args.new_lock, 'every entry is written under the key the list was founded with');
   assert.match((append.args.content as { _: string })._, /^Ugarth — \d{1,2} [A-Z][a-z]+ \d{4}$/);

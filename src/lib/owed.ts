@@ -1,15 +1,20 @@
-// WHAT IS OWED TO THE BEACH. A sale calls for a ticket and a line at the shore; a refund calls for that ticket revoked
-// and a line with a minus sum. Each is kept here before it is tried and struck off once it stands, so a beach or a
-// router out of reach at that moment, or a machine stopped halfway, only makes it late: the rounds (lib/rounds.ts) try
-// it again until it is done, and nobody who has paid waits for an operator to notice.
+// WHAT IS OWED TO THE BEACH. A sale calls for a ticket, a line at the shore and sometimes a seat; a refund calls for
+// each of them to be ended. Each is kept here before it is tried and struck off once it stands, so a beach or a router
+// out of reach at that moment, or a machine stopped halfway, only makes it late: the rounds (lib/rounds.ts) try it again
+// until it is done, and nobody who has paid waits for an operator to notice.
 
 import type { AppContext } from '../types.js';
 
 export type What =
-  | 'ticket'   // paid for, and its grain never landed: the whole issue again (body: the buyer's own line, if any)
-  | 'line'     // the sale's IN line at the shore (body: the entry, as JSON)
-  | 'revoke'   // the grain of a refunded ticket (body: its [ticket-revoked …] envelope)
-  | 'back';    // the refund's own line at the shore, a minus sum (body: the entry, as JSON)
+  | 'ticket'   // the grain of a sale that is paid for (body: the buyer's own line for a list, if any)
+  | 'line'     // the sale's line at the shore       (body, as for all below: a Telling, lib/issuance.ts, as JSON)
+  | 'seat'     // its seat on seats:<thing>
+  | 'revoke'   // the ticket of a refunded sale (body: its [ticket-revoked …] envelope)
+  | 'back'     // the refund's own line at the shore, a minus sum
+  | 'unseat';  // the seat given back
+
+// what ends a thing is written after the thing itself
+const AFTER: Partial<Record<What, What>> = { back: 'line', unseat: 'seat' };
 
 export type OwedRow = { purchase_id: string; what: What; body: string; since: string; next_at: string; tries: number };
 
@@ -31,7 +36,13 @@ export function isOwed(ctx: AppContext, purchase_id: string, what: What): boolea
   return !!ctx.db.prepare('SELECT 1 FROM owed WHERE purchase_id = ? AND what = ?').get(purchase_id, what);
 }
 
-// Everything due by a moment, in the order it was kept: a sale's line before its refund's
+// Whether this must wait for what it ends
+export function waits(ctx: AppContext, purchase_id: string, what: What): boolean {
+  const first = AFTER[what];
+  return !!first && isOwed(ctx, purchase_id, first);
+}
+
+// Everything due by a moment, in the order it was kept
 export function owing(ctx: AppContext, now: Date): OwedRow[] {
   return ctx.db.prepare('SELECT * FROM owed WHERE next_at <= ? ORDER BY rowid').all(now.toISOString()) as OwedRow[];
 }
@@ -56,8 +67,9 @@ export function lineWaits(ctx: AppContext, product_id: string): boolean {
     .get(product_id);
 }
 
-// ONE AT A TIME: whatever is done to one purchase waits for what was begun on it before, so a webhook delivered twice at
-// once, a refund and a round never both read it as it was. A turn never takes another turn at the same name inside it.
+// ONE AT A TIME FOR ONE BUYER. Every ticket of theirs is written on one grain, so whatever is done for one of their
+// purchases waits for what was begun before on any of them: a webhook delivered twice at once, a refund and a round, a
+// refund and a new purchase never both read things as they were. A turn never takes another of the same name inside it.
 const turns = new Map<string, Promise<unknown>>();
 export async function inTurn<T>(name: string, work: () => Promise<T>): Promise<T> {
   const before = turns.get(name);
@@ -71,4 +83,9 @@ export async function inTurn<T>(name: string, work: () => Promise<T>): Promise<T
   } finally {
     if (turns.get(name) === mine) turns.delete(name);
   }
+}
+export const turnOf = (buyer: string): string => `buyer ${buyer.replace(/^agent:/, '').toLowerCase()}`;
+export function inBuyersTurn<T>(ctx: AppContext, purchase_id: string, work: () => Promise<T>): Promise<T> {
+  const row = ctx.db.prepare('SELECT buyer_agent_id FROM purchases WHERE id = ?').get(purchase_id) as { buyer_agent_id: string } | undefined;
+  return inTurn(row ? turnOf(row.buyer_agent_id) : purchase_id, work);
 }

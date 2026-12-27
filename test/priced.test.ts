@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
 import { loadConfig } from '../src/lib/config.js';
 import { StripeDriver } from '../src/drivers/stripe.js';
-import { fakeCtx, fakeMcpClient, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { Product } from '../src/types.js';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -50,8 +50,7 @@ afterEach(() => { globalThis.fetch = realFetch; THINGS = {}; MACHINE_SAYS = MACH
 function setup() {
   engine();
   const driver = fakeStripeDriver();
-  const mcp = fakeMcpClient();
-  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? `[append @ "https://beach.test/${String(args.block)}" → slot 4]` : '[written]'));
+  const mcp = fakeBeach();
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }
@@ -125,7 +124,7 @@ test('paid: the grain and the line at the shore run for the law\'s while, and a 
   await app.request('/webhook/stripe', { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': 'sig' }, body: '{}' });
 
   const until = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
-  const appends = mcp.calls.filter((c) => c.name === 'bsp' && c.args.append);
+  const appends = mcp.calls.filter((c) => c.name === 'bsp' && c.args.append && !c.args.spindle);
   const shore = appends.find((c) => c.args.block === 'ledger:shore-tickets')!;
   assert.equal((shore.args.content as Record<string, string>)._, `IN — £3 · from ana · for coil · held by ana · until ${until}`);
   const seat = appends.find((c) => c.args.block === 'seats:coil')!;

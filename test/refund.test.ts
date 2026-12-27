@@ -1,12 +1,19 @@
-import { test } from 'node:test';
+import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
-import { fakeCtx } from './helpers.js';
+import { atBeach, fakeBeach, fakeCtx as plainCtx, type FakeBeach, type FakeCtxOverrides } from './helpers.js';
 import type { PurchaseRow } from '../src/lib/db.js';
 import { owedCount } from '../src/lib/owed.js';
 import { round } from '../src/lib/rounds.js';
 
 const AUTH = { authorization: 'Bearer admin-token' };
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
+function fakeCtx(overrides: FakeCtxOverrides = {}) {
+  const beach = fakeBeach();
+  atBeach(beach);
+  return plainCtx({ mcp: beach, ...overrides });
+}
 
 function seedPaid(
   ctx: ReturnType<typeof fakeCtx>,
@@ -32,6 +39,8 @@ function seedPaid(
       overrides.amount_cents ?? 1000,
       overrides.currency ?? 'usd',
     );
+  // its ticket, as the beach holds it: the issuer's side of the one grain between them
+  (ctx.mcp as FakeBeach).held.set('grain:fakepairid12345a', { key: null, root: { _: 'Ticket', 2: { _: `[ticket face=character scope=frame:test expires=2099-01-01T00:00:00Z nonce=${id}]` }, 9: { 2: 'tickets-test' } } });
   return id;
 }
 
@@ -153,9 +162,8 @@ test('refund: stripe failure → 502, no row update, no grain write', async () =
 test('refund: grain revoke failure after stripe success → the refund stands, the revocation is owed and made by a later round', async () => {
   const ctx = fakeCtx();
   const id = seedPaid(ctx);
-  const mcp = ctx.mcp as ReturnType<typeof import('./helpers.js').fakeMcpClient>;
-  // Make bsp writes fail (revoke is a bsp write).
-  mcp.setResponse('bsp', () => 'Write rejected: simulated lock failure');
+  const beach = ctx.mcp as FakeBeach;
+  beach.shut.add('grain:fakepairid12345a'); // the beach takes no write there
 
   const app = createApp(ctx);
   const res = await app.request(`/admin/refund/${id}`, {
@@ -172,10 +180,10 @@ test('refund: grain revoke failure after stripe success → the refund stands, t
   assert.equal(row.status, 'refunded');
   assert.equal((await app.request(`/admin/refund/${id}`, { method: 'POST', headers: AUTH })).status, 400);
 
-  // The beach takes writes again: the same revocation, made as it was first written.
-  mcp.setResponse('bsp', () => '[wrote point @ "1.1"]');
+  // It takes them again: the same revocation, made as it was first written.
+  beach.shut.clear();
   await round(ctx, 1, new Date(Date.now() + 2 * 60_000));
-  assert.match(mcp.calls.at(-1)!.args.content as string, /^\[ticket-revoked at=\S+ reason=admin-refund\]$/);
+  assert.match(beach.held.get('grain:fakepairid12345a')!.root['2']['1'], /^\[ticket-revoked at=\S+ reason=admin-refund\]$/);
   assert.equal(owedCount(ctx), 0);
 });
 
