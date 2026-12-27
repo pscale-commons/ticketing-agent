@@ -312,11 +312,11 @@ test('part of a payment back leaves its ticket standing; the rest of it ends the
 
 test('a refund heard before the sale\'s own word: part of it leaves the sale to be issued, the whole of it never issues', async () => {
   const s = setup();
-  const part = await open(s, 'ana', {}, 'supporter'), whole = await open(s, 'ben', {}, 'supporter');
+  const part = await open(s, 'ana', {}, 'supporter'), whole = await open(s, 'ben', {}, 'supporter'), unsaid = await open(s, 'cai', {}, 'supporter');
   for (const id of [part, whole]) s.stripe.lookups.set(`cs_${id}`, { paid: true, purchase_id: id, product_id: 'supporter', buyer_agent_id: 'x', amount_cents: 5000, currency: 'gbp' });
-  gone(s, part, 500); gone(s, whole, 5000);
+  gone(s, part, 500); gone(s, whole, 5000); gone(s, unsaid, 5000); // of the third, Stripe cannot say what was paid
   await round(s.ctx);
-  assert.deepEqual([row(s, part).status, row(s, whole).status], ['pending', 'refunded']);
+  assert.deepEqual([row(s, part).status, row(s, whole).status, row(s, unsaid).status], ['pending', 'refunded', 'pending']);
   await paid(s, part, 5000);
   assert.equal((await paid(s, whole, 5000)).ignored, 'status:refunded');
   assert.deepEqual([row(s, part).status, onGrain(s, 'founders', 'ben')], ['paid', null]);
@@ -413,6 +413,13 @@ test('paid twice and one given back: the other still stands on their grain, whic
   assert.deepEqual(onGrain(s, 'founders', 'ana'), { ticket: third.id, revoked: true });
 });
 
+test('a ticket on their grain that is not the one refunded is left as it is', async () => {
+  const s = setup();
+  const { id } = await support(s);
+  s.beach.grain('founders', 'ana')!['ana' < 'founders' ? '2' : '1']._ = '[ticket face=author scope=frame:founders expires=2099-01-01T00:00:00Z nonce=not-in-these-records]';
+  assert.deepEqual([(await refund(s, id)).revoked, onGrain(s, 'founders', 'ana'), owed(s)], [false, { ticket: 'not-in-these-records', revoked: false }, []]);
+});
+
 test('one that has run out does not keep a refunded ticket standing', async () => {
   const s = setup();
   const old = await sell(s); await blink();
@@ -435,6 +442,7 @@ test('a refund, and the same buyer\'s new purchase landing in the middle of it: 
   const back = refund(s, old.id);
   await started;
   const bought = paid(s, next, 5000);
+  await new Promise((r) => setTimeout(r, 40)); // as far as it can get while the refund is still at the beach
   let_go();
   await Promise.all([back, bought]);
   assert.deepEqual([row(s, next).status, onGrain(s, 'founders', 'ana')], ['paid', { ticket: next, revoked: false }]);
