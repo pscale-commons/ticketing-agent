@@ -221,7 +221,7 @@ On a direct sale `/admin/refund` gives the beach's fee back with the money (`· 
 
 ### What the beach has yet to take
 
-Each write a sale or a refund calls for is kept in the `owed` table before it is tried and struck off once it stands, so a beach out of reach at that moment, or a machine stopped halfway, only makes it late. The rounds try again a minute later, then after two minutes, four, eight, up to once an hour, until it is done. A line sent again is looked for in the ledger first, so it is never written twice. While a shore line already paid for has failed twice, that product sells nothing more: its form says so and says to come back.
+A ticket paid for, its line at the shore, a refund's revocation and its line: each is kept in the `owed` table before it is tried and struck off once it stands, so a beach out of reach at that moment, or a machine stopped halfway, only makes it late. The rounds try again a minute later, then after two minutes, four, eight, up to once an hour, until it is done. A line sent again is looked for in the ledger first, so it is never written twice. While a shore line already paid for has failed twice, that product sells nothing more: its form says so and says to come back. (A buyers' list or a seat that could not be written is still only logged, for the operator to write.)
 
 ### Paid direct (Stripe Connect)
 

@@ -36,7 +36,7 @@ A small HTTP service (Hono on Node 22) that:
 4. **On payment success, issues a grain** via `pscale_grain_reach` to the buyer's `agent_id`, with envelope text per the payway convention.
 5. **Runs a verifier worker** that watches configured collectives, walks ticket grains, and writes `[ticket-verified]` / `[ticket-rejected]` / `[ticket-expired]` envelopes onto registrations.
 6. **Writes a public audit log** to its own beach at `verifier-audit:<yyyy-mm>` — append-only, one block per calendar month.
-7. **Handles refunds** by writing `[ticket-revoked]` envelopes onto issued grains (Stripe driver also calls the Stripe refund API).
+7. **Handles refunds**, made here or in Stripe, by writing `[ticket-revoked]` envelopes onto issued grains, and the sale's line with a minus sum at the shore (`/admin/refund` also calls the Stripe refund API).
 
 That's it. The full reference build is M0–M7 in §8 of the protocol doc. M0–M6 are implemented and validated end-to-end against the bsp-mcp federated substrate (issue → register → verify → audit → revoke); M7 (deploy) remains.
 
@@ -88,7 +88,10 @@ src/
     ├── grain.ts             # establish / walk / revoke a grain via bsp-mcp
     ├── grain-passphrase.ts  # HMAC per-grain passphrase derivation
     ├── pscale.ts            # tiny in-tree bsp-mcp Streamable-HTTP client
-    ├── issuance.ts          # the one issuance path shared by all drivers
+    ├── issuance.ts          # the one issuance path shared by all drivers, and the line at the shore
+    ├── refund.ts            # money given back, here or in Stripe: revoke, the minus line, asking Stripe
+    ├── owed.ts              # writes to the beach not yet made; one thing at a time for one purchase
+    ├── rounds.ts            # once a minute: found the ledgers, make what is owed, hear refunds
     ├── rate-limit.ts        # per-product hour/day caps from the purchases table
     ├── verifier.ts          # eight-rule check + revocation/expiry sweeps
     └── audit.ts             # public audit log (sed:<verifier-id>-audit-<yyyy-mm>)
@@ -103,7 +106,7 @@ Milestone status (per protocol §8):
 
 ## Storage
 
-**SQLite at `data/purchases.sqlite`** (gitignored). Four tables: `purchases` (below), `verifier_decisions` (local record of which registrations have been processed, so the verifier never re-audits a decision), and for paid direct `payees` (the Stripe account a handle is paid into, bound by its own key — a fiat-side fact like a Stripe reference, never on the beach) and `connect_nonces` (each signed connect taken once). The `purchases` table:
+**SQLite at `data/purchases.sqlite`** (gitignored). Five tables: `purchases` (below), `verifier_decisions` (local record of which registrations have been processed, so the verifier never re-audits a decision), `owed` (each write to the beach that a payment or a refund calls for, from before it is tried until it stands: a fiat side-effect not yet carried out, never what the beach holds), and for paid direct `payees` (the Stripe account a handle is paid into, bound by its own key — a fiat-side fact like a Stripe reference, never on the beach) and `connect_nonces` (each signed connect taken once). The `purchases` table:
 
 | column | purpose |
 |---|---|
