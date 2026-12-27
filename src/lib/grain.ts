@@ -122,7 +122,9 @@ export async function pairOf(client: McpClient, issuer: string, buyer: string): 
   const text = await client.callTool('pscale_grain_reach', {
     handle: issuer, partner_handle: buyer, description: '-', my_side_content: '-', my_passphrase: 'none: nothing is written', verify_only: true,
   });
-  return PAIR_ID_RE.exec(text)?.[1] ?? null;
+  const pair = PAIR_ID_RE.exec(text)?.[1];
+  if (!pair && !/^Reach refused/.test(text)) throw new Error(`the grain of ${issuer} and ${buyer} could not be looked for: ${text.slice(0, 160)}`);
+  return pair ?? null; // a name the beach refuses to reach has none
 }
 
 // ── walk ─────────────────────────────────────────────────────────────────

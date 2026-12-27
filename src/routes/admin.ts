@@ -209,7 +209,14 @@ export function adminRoutes(ctx: AppContext): Hono {
     ctx.db.prepare('UPDATE purchases SET notes = ? WHERE id = ?').run(noted(row.notes, note), purchase_id);
     const fresh = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(purchase_id) as PurchaseRow;
 
-    const result = await issueGrain({ ctx, purchase: fresh, product });
+    // an older failure kept no sum, and Stripe is the record of it: a sale is never written for nothing
+    let sum: { amount_cents: number; currency: string } | undefined;
+    if (row.driver === 'stripe' && row.amount_cents === null && row.driver_ref && ctx.stripeDriver?.lookupPaid) {
+      const found = await ctx.stripeDriver.lookupPaid(row.driver_ref, directOf(row)?.account).catch(() => null);
+      if (!found?.paid) return c.json({ error: 'stripe_lookup_failed', note: 'what was paid is not known here, and Stripe did not say it was paid' }, 502);
+      sum = { amount_cents: found.amount_cents, currency: found.currency };
+    }
+    const result = await issueGrain({ ctx, purchase: fresh, product, ...sum });
     if (!result.ok) return c.json({ error: 'grain_issuance_failed', reason: result.reason }, 502);
     ctx.log.info({ purchase_id, product_id: product.id, pair_id: result.pair_id }, 'admin/reissue: ticket written');
     return c.json({ ok: true, purchase_id, pair_id: result.pair_id, issuer_side: result.issuer_side });

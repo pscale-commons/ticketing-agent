@@ -110,6 +110,7 @@ for (const [how, before] of [
   ['cannot be latched', (s: Setup) => s.beach.unlatchable.add(LEDGER)],
   ['stands open and cannot be latched', (s: Setup) => { s.beach.unlatchable.add(LEDGER); s.beach.held.set(LEDGER, { key: null, root: { _: 'open' } }); }],
   ['cannot be asked about', (s: Setup) => s.beach.shut.add(LEDGER)],
+  ['is not seen at the beach\'s own address', (s: Setup) => { s.beach.deaf = true; }],
 ] as const) {
   test(`a ledger that ${how} is not the machine's own: nothing is written in it, and nothing sold for it`, async () => {
     const s = setup();
@@ -122,7 +123,7 @@ for (const [how, before] of [
     assert.equal((await json(post(s, '/share/ticket', { buyer_agent_id: 'ana', for: 'football' }))).error, 'not_just_now');
     assert.deepEqual([s.stripe.createdSessions.length, lines(s)], [0, []]);
     // and once it can be held, it is, and it sells
-    s.beach.held.clear(); s.beach.shut.clear(); s.beach.unlatchable.clear();
+    s.beach.held.clear(); s.beach.shut.clear(); s.beach.unlatchable.clear(); s.beach.deaf = false;
     assert.equal((await s.app.request('/share/ticket?for=football')).status, 200);
   });
 }
@@ -225,18 +226,37 @@ test('a name typed with a slipped capital, where the beach knows it without, get
   assert.deepEqual(onGrain(s, 'tickets-test', 'ana'), { ticket: id, revoked: true });
 });
 
-test('a seat that could not be written is written later; given back, its list says so', async () => {
+test('a seat that could not be written is written later; given back, nothing is added to its list, whose readers count its lines', async () => {
   const s = setup();
+  const id = await open(s, 'ana', { for: 'studio' });
   s.beach.shut.add('seats:studio');
-  const { id } = await sell(s, 'ana', { for: 'studio' }, 300);
+  await paid(s, id, 300);
   assert.deepEqual(owed(s), ['seat']);
   s.beach.shut.clear();
   await round(s.ctx, 1, soon(2));
-  const today = day(0);
-  assert.deepEqual(lines(s, 'seats:studio'), [`ana — ${today} · until ${day(30)}`]);
+  assert.deepEqual(lines(s, 'seats:studio'), [`ana — ${day(0)} · until ${day(30)}`]);
   await refund(s, id);
-  assert.deepEqual(lines(s, 'seats:studio')[1], `ana — ${today} · given back · until ${day(30)}`);
-  assert.deepEqual(owed(s), []);
+  assert.deepEqual([lines(s, 'seats:studio').length, owed(s)], [1, []]);
+  assert.ok(s.said.some((m) => /its name stays on the list/.test(m)), 'whoever runs the machine is told');
+});
+
+test('a seat still to be written when its sale is given back is not written after', async () => {
+  const s = setup();
+  const id = await open(s, 'ana', { for: 'studio' });
+  s.beach.shut.add('seats:studio');
+  await paid(s, id, 300);
+  await refund(s, id);
+  s.beach.shut.clear();
+  await round(s.ctx, 1, soon(9));
+  assert.deepEqual([lines(s, 'seats:studio'), owed(s)], [[], []]);
+});
+
+test('a seat is sold only where this machine can write it', async () => {
+  const s = setup();
+  s.beach.unlatchable.add('seats:studio');
+  assert.match(await (await s.app.request('/share/ticket?for=studio')).text(), /Not yet on sale[\s\S]*Its seats cannot be written at the beach/);
+  assert.equal((await json(post(s, '/share/ticket', { buyer_agent_id: 'ana', for: 'studio' }))).error, 'not_on_sale');
+  assert.equal((await s.app.request('/share/ticket?for=football')).status, 200, 'and anything else sells as before');
 });
 
 // ── a payment given back ───────────────────────────────────────────────
@@ -345,6 +365,18 @@ test('a sale marked failed whose grain had landed all the same, given back, has 
   assert.deepEqual([r.ok, r.revoked, onGrain(s, 'founders', 'ana')], [true, true, { ticket: id, revoked: true }]);
 });
 
+test('a failed sale given back while the beach stumbles: an error is not taken for "no grain", and its ticket is ended after', async () => {
+  const s = setup();
+  const { id } = await support(s);
+  s.ctx.db.prepare("UPDATE purchases SET status = 'failed', grain_pair_id = NULL, paid_at = NULL WHERE id = ?").run(id);
+  const call = s.beach.callTool;
+  s.beach.callTool = async (name, args) => (args.verify_only ? 'Tool pscale_grain_reach failed: HTTP 500: {"error":"fetch failed","code":"handler_crash"}' : call(name, args));
+  assert.deepEqual((await refund(s, id)).owed, ['revoke']);
+  s.beach.callTool = call;
+  await round(s.ctx, 1, soon(2));
+  assert.deepEqual([onGrain(s, 'founders', 'ana'), owed(s)], [{ ticket: id, revoked: true }, []]);
+});
+
 test('refunded while the beach is out of reach: the money is back, and what is left is written when it returns', async () => {
   const s = setup();
   const { id } = await sell(s);
@@ -446,6 +478,35 @@ test('a refund, and the same buyer\'s new purchase landing in the middle of it: 
   let_go();
   await Promise.all([back, bought]);
   assert.deepEqual([row(s, next).status, onGrain(s, 'founders', 'ana')], ['paid', { ticket: next, revoked: false }]);
+});
+
+test('a product whose issuer has changed since: the ticket is ended where it stands, under the issuer that wrote it', async () => {
+  const s = setup();
+  const { id } = await support(s);
+  s.ctx.config.products = s.ctx.config.products.map((p) => (p.id === 'supporter' ? { ...p, issuer: 'founders-two' } : p));
+  assert.deepEqual([(await refund(s, id)).revoked, onGrain(s, 'founders', 'ana')], [true, { ticket: id, revoked: true }]);
+});
+
+test('an older ticket whose grain comes late is not written over a later one', async () => {
+  const s = setup();
+  s.beach.shut.add('grain:');
+  const older = await sell(s, 'eve', { for: 'football', cup: 'lunar' }, 200); await blink();
+  s.beach.shut.clear();
+  const later = await sell(s, 'eve');
+  await round(s.ctx, 1, soon(2));
+  assert.deepEqual([onGrain(s, 'tickets-test', 'eve'), owed(s), lines(s).length], [{ ticket: later.id, revoked: false }, [], 2]);
+  assert.equal(row(s, older.id).grain_pair_id, row(s, later.id).grain_pair_id);
+});
+
+test('a failure that kept no sum, issued by hand: the sum is asked of Stripe, and nothing is written where Stripe cannot say', async () => {
+  const s = setup();
+  const id = await open(s, 'ana', { for: 'football' });
+  s.ctx.db.prepare("UPDATE purchases SET status = 'failed' WHERE id = ?").run(id);
+  assert.equal((await post(s, `/admin/reissue/${id}`, {}, ADMIN)).status, 502);
+  assert.deepEqual([row(s, id).status, lines(s)], ['failed', []]);
+  s.stripe.lookups.set(`cs_${id}`, { paid: true, purchase_id: id, product_id: 'ticket', buyer_agent_id: 'ana', amount_cents: 100, currency: 'gbp' });
+  assert.equal((await post(s, `/admin/reissue/${id}`, {}, ADMIN)).status, 200);
+  assert.match(lines(s)[0]!, /^IN — £1 · from ana · for football/);
 });
 
 test('a product no longer in the config: its refund still ends the ticket on the grain, and says what is left to a hand', async () => {

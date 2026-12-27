@@ -1,7 +1,7 @@
 // MONEY GIVEN BACK ends what it bought, however it went back: POST /admin/refund, Stripe's own Dashboard or app, a
 // maker's dashboard for a sale paid to them directly. The purchase is marked refunded once, and what that calls for is
-// owed to the beach in the same step (lib/owed.ts): its ticket ended on the grain; at the shore its own line again with
-// a minus sum, which the beach's engine reads as that ticket ended and its money gone back; and its seat, if it had one.
+// owed to the beach in the same step (lib/owed.ts): its ticket ended on the grain, and at the shore its own line again
+// with a minus sum, which the beach's engine reads as that ticket ended and its money gone back.
 
 import type { AppContext, Product } from '../types.js';
 import type { PurchaseRow } from './db.js';
@@ -9,7 +9,7 @@ import { buildRevoked, isParseError, parseEnvelope } from './envelope.js';
 import { pairOf, revoke, viewGrain } from './grain.js';
 import { derivePassphrase } from './grain-passphrase.js';
 import { bareAgent, beachOf, directOf, issuerOf, lineOf, noted, runsUntil, seatOf, tell, writeGrain, type Telling } from './issuance.js';
-import { inBuyersTurn, inTurn, isOwed, owe, struck, waits, type What } from './owed.js';
+import { inBuyersTurn, inTurn, isOwed, owe, struck, type What } from './owed.js';
 import { readBlock } from './pscale.js';
 
 const productOf = (ctx: AppContext, row: PurchaseRow): Product | undefined => ctx.config.products.find((p) => p.id === row.product_id);
@@ -26,35 +26,32 @@ export async function takeBack(
   // a failed sale may have its grain all the same, landed though the answer was lost
   const revocation = sold || row.status === 'failed' ? buildRevoked({ at: now.toISOString().replace(/\.\d+Z$/, 'Z'), reason: o.reason }) : null;
   const line = sold && product?.shore_ledger && (row.amount_cents ?? 0) > 0 ? lineOf(product, row, row.amount_cents!, paid, { at: now, fee: o.fee_back }) : null;
-  const seat = sold && product ? seatOf(product, row, paid, now) : null;
 
   const took = ctx.db.transaction(() => {
     const marked = ctx.db
       .prepare("UPDATE purchases SET status = 'refunded', refunded_at = ?, notes = ? WHERE id = ? AND status != 'refunded'")
       .run(now.toISOString(), noted(row.notes, o.note), row.id);
     if (marked.changes === 0) return false;
-    struck(ctx, row.id, 'ticket'); // a ticket that never landed is not issued now
+    for (const what of ['ticket', 'seat'] as const) struck(ctx, row.id, what); // what never landed is not issued now
     if (revocation) owe(ctx, row.id, 'revoke', revocation);
     if (line) owe(ctx, row.id, 'back', JSON.stringify(line));
-    if (seat) owe(ctx, row.id, 'unseat', JSON.stringify(seat));
     return true;
   })();
   if (!took) return null;
 
   const revoked = revocation ? await endTicket(ctx, row, revocation) : false;
-  const shore = line ? await tellBack(ctx, row.id, 'back', line) : undefined;
-  if (seat) await tellBack(ctx, row.id, 'unseat', seat);
+  const shore = line ? await tellBack(ctx, row.id, line) : undefined;
   // what this machine cannot take back by itself is said to whoever runs it
   if (sold && !product) ctx.log.error({ purchase_id: row.id, product_id: row.product_id }, 'REFUNDED, but its product is no longer in the config: if it wrote a line at the shore, write its minus line by hand');
-  if (sold && product?.register_buyer) ctx.log.warn({ purchase_id: row.id, product_id: row.product_id }, 'refunded; its name stays on the list its sale wrote it on, for whoever keeps the list');
-  const owed = (['line', 'seat', 'revoke', 'back', 'unseat'] as const).filter((w) => isOwed(ctx, row.id, w));
+  if (sold && product && (product.register_buyer || seatOf(product, row, paid))) ctx.log.warn({ purchase_id: row.id, product_id: row.product_id }, 'refunded; its name stays on the list its sale wrote it on, for whoever keeps the list to take off');
+  const owed = (['line', 'revoke', 'back'] as const).filter((w) => isOwed(ctx, row.id, w));
   ctx.log.info({ purchase_id: row.id, product_id: row.product_id, buyer_agent_id: row.buyer_agent_id, reason: o.reason, revoked, shore, owed }, 'refunded');
   return { revoked, ...(shore ? { shore } : {}), owed };
 }
 
-// A line that ends another is told after it: a sale whose own line still waits is written first
-export async function tellBack(ctx: AppContext, purchase_id: string, what: 'back' | 'unseat', t: Telling, again = false): Promise<string | undefined> {
-  return waits(ctx, purchase_id, what) ? undefined : tell(ctx, purchase_id, what, t, again);
+// The refund's line is told after its sale's: where that one still waits, this one does too
+export async function tellBack(ctx: AppContext, purchase_id: string, t: Telling, again = false): Promise<string | undefined> {
+  return isOwed(ctx, purchase_id, 'line') ? undefined : tell(ctx, purchase_id, 'back', t, again);
 }
 
 // THE TICKET ENDED ON ITS GRAIN. One grain stands between the machine and each buyer, and each ticket of theirs is
@@ -66,9 +63,12 @@ export async function endTicket(ctx: AppContext, row: PurchaseRow, revocation: s
   let revoked = false;
   try {
     const pair = row.grain_pair_id ?? (product ? await pairOf(ctx.mcp, issuerOf(ctx, product), buyer) : null);
-    const grain = viewGrain((pair && (await readBlock(beachOf(ctx), `grain:${pair}`))) || {});
-    const mine = (who: string | null): boolean => (product ? who === issuerOf(ctx, product) : !!who && who.toLowerCase() !== buyer.toLowerCase());
-    const side = (['1', '2'] as const).find((s) => mine(grain.agents[s]));
+    const block = pair && (await readBlock(beachOf(ctx), `grain:${pair}`));
+    if (row.grain_pair_id && !block) ctx.log.warn({ purchase_id: row.id, pair_id: pair, at: beachOf(ctx) }, 'refunded, and no grain of that name stands at this address, so none is ended');
+    const grain = viewGrain(block || {});
+    // the issuer's side, as the grain records it: the one the product names now, or, where that has changed since, whoever is not the buyer
+    const sides = ['1', '2'] as const, issuer = product && issuerOf(ctx, product);
+    const side = sides.find((s) => grain.agents[s] === issuer) ?? sides.find((s) => !!grain.agents[s] && grain.agents[s]!.toLowerCase() !== buyer.toLowerCase());
     const ticket = parseEnvelope((side && grain.sides[side].envelope) ?? '');
     if (pair && side && !isParseError(ticket) && ticket.kind === 'ticket' && ticket.nonce === row.id) {
       const other = stillRunning(ctx, row, pair);

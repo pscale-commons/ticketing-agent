@@ -21,7 +21,7 @@ import type { AppContext, Product } from '../types.js';
 import type { PurchaseRow } from '../lib/db.js';
 import * as rateLimit from '../lib/rate-limit.js';
 import { verifyGift } from '../drivers/gift.js';
-import { foundLedgers, issueGrain } from '../lib/issuance.js';
+import { holds, issueGrain, ledgerOf, seatsFor } from '../lib/issuance.js';
 import { inTurn, lineWaits, turnOf } from '../lib/owed.js';
 import { readTerms, soldHere, type Priced, type Use } from '../lib/terms.js';
 import { boundAccount } from '../lib/connect.js';
@@ -373,9 +373,8 @@ function renderEmailStep(product: Product, buyer_agent_id: string): string {
 // (lib/issuance.ts hold), and for any line already paid for to land (lib/owed.ts lineWaits)
 const NOT_NOW = 'The beach\u2019s ledger cannot be written just now, so no ticket is sold until it can. It is tried again every few minutes: come back shortly.';
 async function canWrite(ctx: AppContext, product: Product): Promise<boolean> {
-  if (!product.shore_ledger) return true;
-  if (!ctx.live.own.has(product.shore_ledger)) await foundLedgers(ctx);
-  return ctx.live.own.has(product.shore_ledger) && !lineWaits(ctx, product.id);
+  const ledger = ledgerOf(product);
+  return !ledger || ((await holds(ctx, ledger)) && !lineWaits(ctx, product.id));
 }
 
 function renderStatus(title: string, message: string, productId: string): string {
@@ -541,6 +540,10 @@ async function lawsSale(ctx: AppContext, product: Product, termsUrl: string, ter
     return { error: 'not_sold_here', note: priced.machine === 'test'
       ? 'Its law takes no money yet: tickets for it are a test, written at the beach and never charged.'
       : 'Its law names another ticket machine.', status: 409 };
+  }
+  // A SEAT is sold only where this machine can write it: its list is to be the machine's own before anyone pays for a place
+  if (priced.opens.kind === 'seat' && !(await holds(ctx, seatsFor(forWhat)))) {
+    return { error: 'not_on_sale', note: `Its seats cannot be written at the beach, so none is on sale: ${seatsFor(forWhat).block} is not this machine's to write in.`, status: 409 };
   }
   // PAID DIRECT (brief:paid-direct 2.2): its line names a maker to be paid directly, so it is on sale only once that
   // maker has connected their own account here and Stripe says the account takes payments

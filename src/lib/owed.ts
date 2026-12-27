@@ -1,5 +1,5 @@
-// WHAT IS OWED TO THE BEACH. A sale calls for a ticket, a line at the shore and sometimes a seat; a refund calls for
-// each of them to be ended. Each is kept here before it is tried and struck off once it stands, so a beach or a router
+// WHAT IS OWED TO THE BEACH. A sale calls for a ticket, a line at the shore and sometimes a seat; a refund calls for the
+// ticket ended and a line of its own. Each is kept here before it is tried and struck off once it stands, so a beach or a router
 // out of reach at that moment, or a machine stopped halfway, only makes it late: the rounds (lib/rounds.ts) try it again
 // until it is done, and nobody who has paid waits for an operator to notice.
 
@@ -10,11 +10,7 @@ export type What =
   | 'line'     // the sale's line at the shore       (body, as for all below: a Telling, lib/issuance.ts, as JSON)
   | 'seat'     // its seat on seats:<thing>
   | 'revoke'   // the ticket of a refunded sale (body: its [ticket-revoked …] envelope)
-  | 'back'     // the refund's own line at the shore, a minus sum
-  | 'unseat';  // the seat given back
-
-// what ends a thing is written after the thing itself
-const AFTER: Partial<Record<What, What>> = { back: 'line', unseat: 'seat' };
+  | 'back';    // the refund's own line at the shore, a minus sum
 
 export type OwedRow = { purchase_id: string; what: What; body: string; since: string; next_at: string; tries: number };
 
@@ -34,12 +30,6 @@ export function struck(ctx: AppContext, purchase_id: string, what: What): void {
 
 export function isOwed(ctx: AppContext, purchase_id: string, what: What): boolean {
   return !!ctx.db.prepare('SELECT 1 FROM owed WHERE purchase_id = ? AND what = ?').get(purchase_id, what);
-}
-
-// Whether this must wait for what it ends
-export function waits(ctx: AppContext, purchase_id: string, what: What): boolean {
-  const first = AFTER[what];
-  return !!first && isOwed(ctx, purchase_id, first);
 }
 
 // Everything due by a moment, in the order it was kept

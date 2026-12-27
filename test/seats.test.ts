@@ -3,10 +3,10 @@
 // machine can write — never the open sed: collective — and sold from a form
 // that asks for the character and keeps the machinery out of the player's way.
 
-import { test } from 'node:test';
+import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
-import { fakeBeach, fakeCtx, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { atBeach, fakeBeach, fakeCtx, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { PurchaseRow } from '../src/lib/db.js';
 import type { Product } from '../src/types.js';
 
@@ -25,9 +25,12 @@ const SEAT: Product = {
   price: { driver: 'stripe', stripe_price_id: 'price_seat' },
 };
 
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
 function setup() {
   const driver = fakeStripeDriver();
   const mcp = fakeBeach();
+  atBeach(mcp);
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, SEAT] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }

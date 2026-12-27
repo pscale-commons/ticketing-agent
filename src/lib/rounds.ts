@@ -23,7 +23,7 @@ async function tryOwed(ctx: AppContext, o: OwedRow, now: Date): Promise<void> {
     if (o.what === 'ticket') await issueLate(ctx, row, o.body, now);
     else if (o.what === 'revoke') await endTicket(ctx, row, o.body);
     else if (o.what === 'line' || o.what === 'seat') await tell(ctx, row.id, o.what, JSON.parse(o.body), true);
-    else await tellBack(ctx, row.id, o.what, JSON.parse(o.body), true);
+    else await tellBack(ctx, row.id, JSON.parse(o.body), true);
   }
   if (isOwed(ctx, o.purchase_id, o.what)) putOff(ctx, o, now);
 }
@@ -33,7 +33,11 @@ async function issueLate(ctx: AppContext, row: PurchaseRow, line: string, now: D
   const product = ctx.config.products.find((p) => p.id === row.product_id);
   if (!product) return;
   if (row.status === 'paid') {
-    const grain = await writeGrain(ctx, row, product, new Date(row.paid_at ?? now)).catch((err: Error) => {
+    // each ticket is written over the last, so one that comes late is not written over a later one already there
+    const later = ctx.db
+      .prepare("SELECT grain_pair_id FROM purchases WHERE product_id = ? AND lower(buyer_agent_id) = lower(?) AND status = 'paid' AND grain_pair_id IS NOT NULL AND paid_at > ?")
+      .get(row.product_id, row.buyer_agent_id, row.paid_at) as { grain_pair_id: string } | undefined;
+    const grain = later ? { pair_id: later.grain_pair_id } : await writeGrain(ctx, row, product, new Date(row.paid_at ?? now)).catch((err: Error) => {
       ctx.log.error({ purchase_id: row.id, err: err.message }, 'grain issuance FAILED again; its line at the shore stands without it');
       return null;
     });

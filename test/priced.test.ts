@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
 import { loadConfig } from '../src/lib/config.js';
 import { StripeDriver } from '../src/drivers/stripe.js';
-import { fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { atBeach, fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { Product } from '../src/types.js';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -50,7 +50,8 @@ afterEach(() => { globalThis.fetch = realFetch; THINGS = {}; MACHINE_SAYS = MACH
 function setup() {
   engine();
   const driver = fakeStripeDriver();
-  const mcp = fakeBeach();
+  const mcp = fakeBeach(), site = globalThis.fetch;
+  atBeach(mcp, (u) => site(u));
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }
@@ -155,8 +156,8 @@ test('a ticket that opens live play writes no seat; the beach is kept live at it
 });
 
 test('the engine unread is a refusal, never a sale at a guessed price', async () => {
-  const { app, driver } = setup();
-  globalThis.fetch = (async () => new Response('down', { status: 503 })) as typeof fetch;
+  const { app, driver, mcp } = setup();
+  atBeach(mcp, () => new Response('down', { status: 503 }));
   const res = await post(app, { buyer_agent_id: 'ana', for: 'coil', amount: 300 });
   assert.equal(res.status, 502);
   assert.equal(((await res.json()) as { error: string }).error, 'terms_unread');

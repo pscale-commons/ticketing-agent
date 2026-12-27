@@ -304,6 +304,8 @@ async function hold(ctx: AppContext, block: string, founding: string): Promise<s
   if (!/secret required/.test(without) || !/no node at/.test(within)) {
     throw new Error(`${block} is not held under this machine's own key: ${[founded, without, within].map((t) => t.slice(0, 120)).join(' | ')}`);
   }
+  // and it is seen at the address this machine reads the beach by, so a line is never sent again for being looked for elsewhere
+  if (!(await readBlock(beachOf(ctx), block))) throw new Error(`${beachOf(ctx)} shows no ${block}, which was taken there just now: agent.beach is to be the beach's own address`);
   ctx.live.own.add(block);
   ctx.log.info({ block }, /\[wrote\b/.test(founded) ? 'founded, under this machine\'s own key' : 'stands, under this machine\'s own key');
   return key;
@@ -387,30 +389,41 @@ function ledgerFounding(product: Product): string {
   return `THE SHORE'S LEDGER for ${product.title ?? product.id}: one line for each payment, appended by the ticket machine alone under its own key and never rewritten, in the form the beach's financial engine reads (the block financial-engine 1.1): 'IN — £<amount> · from <giver> · for <a thing, a thing · its column, the beach, or anything> · held by <handle> · until <date>', the moment it was paid at its 3. A payment given back is the same line again with a minus sum, closing 'refunded', its 7 the moment of the sale it gives back, and ends that sale's ticket.`;
 }
 
-// THE LEDGER STANDS BEFORE THE FIRST SALE: founded as the machine starts, and held from then on; until it is, the doors
-// sell nothing it would be written in (routes/purchase.ts). A beach out of reach is asked again next round.
-export async function foundLedgers(ctx: AppContext): Promise<void> {
-  for (const product of ctx.config.products) {
-    if (!product.shore_ledger || ctx.live.own.has(product.shore_ledger)) continue;
-    try {
-      await hold(ctx, product.shore_ledger, ledgerFounding(product));
-    } catch (err) {
-      ctx.log.error({ product_id: product.id, err: (err as Error).message }, 'the ledger at the shore is not held, so nothing is sold for it; tried again next round');
-    }
+// Whether a block is the machine's own to write in, taking it where it can be taken: asked before anything is sold that
+// would be written there (routes/purchase.ts)
+export async function holds(ctx: AppContext, at: { block: string; founding: string }): Promise<boolean> {
+  try {
+    await hold(ctx, at.block, at.founding);
+    return true;
+  } catch (err) {
+    ctx.log.error({ block: at.block, err: (err as Error).message }, 'not this machine\'s own to write in, so nothing is sold that would be written there');
+    return false;
   }
+}
+// THE LEDGERS STAND BEFORE THE FIRST SALE: founded as the machine starts, and asked for again each round until held
+export const ledgerOf = (product: Product): { block: string; founding: string } | null =>
+  product.shore_ledger ? { block: product.shore_ledger, founding: ledgerFounding(product) } : null;
+export async function foundLedgers(ctx: AppContext): Promise<void> {
+  for (const at of ctx.config.products.map(ledgerOf)) if (at && !ctx.live.own.has(at.block)) await holds(ctx, at);
 }
 
 // A SEAT (the block financial-engine 1.1113: writing, 'a seat on a list only the machine writes'): a ticket whose
 // thing's law opens a seat writes its holder on seats:<thing>, a block of this machine's own, so no one else can add
-// one. Whoever keeps the thing reads the list to let the holder write; a payment given back is said there too.
-export function seatOf(product: Product, purchase: PurchaseRow, paid: Date, back?: Date): Telling | null {
+// one. Whoever keeps the thing reads the list to let the holder write. What reads one counts its lines, so a payment
+// given back writes nothing there: its seat is taken off by whoever keeps the thing.
+export function seatOf(product: Product, purchase: PurchaseRow, paid: Date): Telling | null {
   const sale = saleOf(purchase), thing = sale.shore?.for ?? '';
   if (sale.priced?.opens?.kind !== 'seat' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(thing) || thing === 'beach' || thing === 'anything') return null;
-  const holder = bareAgent(purchase.buyer_agent_id), at = back ?? paid;
+  const holder = bareAgent(purchase.buyer_agent_id);
+  return {
+    ...seatsFor(thing),
+    entry: { _: `${holder} — ${paid.toISOString().slice(0, 10)} · until ${runsUntil(product, purchase, paid).slice(0, 10)}`, '1': holder, '3': paid.toISOString() },
+  };
+}
+export function seatsFor(thing: string): { block: string; founding: string } {
   return {
     block: `seats:${thing}`,
-    founding: `THE SEATS of ${thing}: one line for each ticket its law sells that opens a seat, '<handle> — <date> · until <date>', appended by the ticket machine alone under its own key and never rewritten, so no one else can add one; a seat given back is a line saying so, '<handle> — <date> · given back · until <date>'. Whoever keeps ${thing} reads it to let a holder write while their seat lasts.`,
-    entry: { _: `${holder} — ${at.toISOString().slice(0, 10)}${back ? ' · given back' : ''} · until ${runsUntil(product, purchase, paid).slice(0, 10)}`, '1': holder, '3': at.toISOString() },
+    founding: `THE SEATS of ${thing}: one line for each ticket its law sells that opens a seat, '<handle> — <date> · until <date>', appended by the ticket machine alone under its own key and never rewritten, so no one else can add one. Whoever keeps ${thing} reads it to let a holder write while their seat lasts.`,
   };
 }
 

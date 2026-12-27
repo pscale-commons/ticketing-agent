@@ -53,7 +53,7 @@ export function openDb(path: string): Database.Database {
     -- it stands, and tried again until then
     CREATE TABLE IF NOT EXISTS owed (
       purchase_id  TEXT NOT NULL,
-      what         TEXT NOT NULL CHECK (what IN ('ticket', 'line', 'seat', 'revoke', 'back', 'unseat')),
+      what         TEXT NOT NULL CHECK (what IN ('ticket', 'line', 'seat', 'revoke', 'back')),
       body         TEXT NOT NULL DEFAULT '',
       since        TEXT NOT NULL,
       next_at      TEXT NOT NULL,

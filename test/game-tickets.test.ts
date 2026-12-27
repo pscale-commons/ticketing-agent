@@ -6,7 +6,7 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
-import { fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { atBeach, fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { Product } from '../src/types.js';
 
 const ENGINE = 'https://site.test/api/engine';
@@ -57,7 +57,8 @@ const footy = (): Game => ({
 function setup() {
   engine();
   const driver = fakeStripeDriver();
-  const mcp = fakeBeach();
+  const mcp = fakeBeach(), site = globalThis.fetch;
+  atBeach(mcp, (u) => site(u));
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }

@@ -2,12 +2,12 @@
 // shore_ledger writes each payment as one IN line there, under the machine's own key, with what the ticket is
 // for and who gave it as the link said, the holder the handle it went to, and the day its while ends.
 
-import { test } from 'node:test';
+import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
 import { deriveCollectivePassphrase } from '../src/lib/audit.js';
 import { loadConfig } from '../src/lib/config.js';
-import { fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { atBeach, fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { Product } from '../src/types.js';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,9 +25,12 @@ const TICKET: Product = {
   price: { driver: 'stripe', stripe_price_id: 'price_ticket' },
 };
 
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
 function setup() {
   const driver = fakeStripeDriver();
   const mcp = fakeBeach();
+  atBeach(mcp);
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }
