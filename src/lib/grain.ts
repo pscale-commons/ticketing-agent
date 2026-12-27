@@ -117,6 +117,16 @@ export async function establish(input: EstablishInput): Promise<GrainAddress> {
   return parseReachResponse(text);
 }
 
+// Where the grain of two handles stands, or would: the same call made dry, which writes nothing
+export async function pairOf(client: McpClient, issuer: string, buyer: string): Promise<string | null> {
+  const text = await client.callTool('pscale_grain_reach', {
+    handle: issuer, partner_handle: buyer, description: '-', my_side_content: '-', my_passphrase: 'none: nothing is written', verify_only: true,
+  });
+  const pair = PAIR_ID_RE.exec(text)?.[1];
+  if (!pair && !/^Reach refused/.test(text)) throw new Error(`the grain of ${issuer} and ${buyer} could not be looked for: ${text.slice(0, 160)}`);
+  return pair ?? null; // a name the beach refuses to reach has none
+}
+
 // ── walk ─────────────────────────────────────────────────────────────────
 //
 // Read a grain side. Returns the underscore (the envelope) and any
@@ -201,7 +211,10 @@ export async function walkGrain(opts: { client: McpClient; pair_id: string }): P
     spindle: null,
     pscale_attention: null,
   });
-  const block = parseWholeBlockText(text) ?? {};
+  return viewGrain(parseWholeBlockText(text) ?? {});
+}
+
+export function viewGrain(block: Record<string, unknown>): WalkedGrain {
   const agentsRaw = (block['9'] as Record<string, unknown> | undefined) ?? {};
   return {
     agents: {

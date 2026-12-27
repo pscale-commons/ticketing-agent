@@ -159,6 +159,10 @@ Create a Stripe account + product/price; put the `price_id` in the product confi
 (`price: { driver: stripe, stripe_price_id: price_… }`). Point a Stripe webhook at
 `https://<you>/webhook/stripe` and set `STRIPE_WEBHOOK_SECRET`. Test mode first.
 The webhook is signature-verified, idempotent, and rate-limited at issuance.
+Events: `checkout.session.completed`, and those README's "Stripe" names for bank
+transfers and subscriptions. `charge.refunded` is worth adding and not needed:
+with it a refund made in the Dashboard is heard at once, without it when the
+machine next asks (§9).
 
 ## 8. Prove the federation property
 
@@ -169,7 +173,9 @@ it's easy to violate without realising.
 
 ## 9. Operations
 
-- **Refund**: `POST /admin/refund/<purchase_id>` `{ reason }` → Stripe refund (if Stripe) + a `[ticket-revoked]` write to the grain; the verifier emits `[ticket-rejected reason=revoked]` on its next tick.
+- **Refund**: in Stripe, as you would any payment (*Payments* → the payment → *Refund*), or `POST /admin/refund/<purchase_id>` `{ reason }`. Either way the ticket ends: a `[ticket-revoked]` write to the grain (the verifier emits `[ticket-rejected reason=revoked]` on its next tick) and, for the shore's ticket, its line again with a minus sum. One made in Stripe is heard within a minute or two for an hour after the sale, within ten minutes for two days, and within the hour after that. Check first that `GET /health` shows a `refunds_read`: `null` means the key may not read refunds (a restricted key needs `charge_read`).
+- **A sale the beach missed** is kept with what was paid and made again until it lands. `GET /health` counts what is `owed`; if that has not come down in an hour or two, `GET /admin/purchases` and the machine's log say which sale and why, and `/admin/reissue/<purchase_id>` tries a failed one now.
+- **"Not just now" at the ticket's form**: the machine cannot write its ledger, and sells nothing for it until it can. `GET /health` leaves that ledger out of `ledgers`, and the log says what the beach answered.
 - **Rate limits**: per-product hour/day caps (`§3.9`); cap-hit logs high-severity and (if `RATE_LIMIT_WEBHOOK` set) POSTs. Buyers are NOT auto-refunded on cap-hit — operator decides.
 - **Audit log**: public, append-only, one `sed:<agent-bare>-audit-<yyyy-mm>` collective per month. Write-only from our side; for external observers.
 
@@ -206,7 +212,9 @@ in this order:
 
    Deploy the current `main` with it (the config as a file, or whole in `TICKET_AGENT_CONFIG_YAML`). Check:
    `GET /share/ticket?for=football` answers 409 "takes no money yet" while the law still says `test` — the product
-   stands and reads the law.
+   stands and reads the law. `GET /health` names `ledger:shore-tickets` among its `ledgers`: the machine founded it as it
+   started and holds it under its own key, and `<beach>/.well-known/pscale-beach?block=ledger:shore-tickets` shows its opening words
+   and no line. Do this before step 3, so no sale comes before its ledger.
 2. **The law names the machine.** `function:financial-engine` 5 says `· https://<machine>/share/ticket` where it said
    `· test` (the beach's terms, read by the engine on every call; no deploy).
 3. **The keeper turns the dial.** `till:happyseaurchin` 3 says `money: real`. From that moment the engine stops

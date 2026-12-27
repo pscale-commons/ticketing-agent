@@ -100,6 +100,17 @@ export interface AppContext {
   stripeDriver: PaymentDriver | null;
   giftDriver: PaymentDriver;
   manualDriver: PaymentDriver;
+  live: Live;
+}
+
+// What this machine has found out since it started, kept in memory alone
+export type Live = {
+  own: Set<string>;              // the blocks known to answer to this machine's own key, and to nobody without it
+  refunds_read: string | null;   // when Stripe's refunds were last read, or null while they have not been
+  refunds: Map<string, number>;  // each refunded payment already dealt with, and how much of it had gone back
+};
+export function newLive(): Live {
+  return { own: new Set(), refunds_read: null, refunds: new Map() };
 }
 
 export type { Env, Logger };

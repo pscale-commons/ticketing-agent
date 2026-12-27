@@ -2,12 +2,12 @@
 // shore_ledger writes each payment as one IN line there, under the machine's own key, with what the ticket is
 // for and who gave it as the link said, the holder the handle it went to, and the day its while ends.
 
-import { test } from 'node:test';
+import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
 import { deriveCollectivePassphrase } from '../src/lib/audit.js';
 import { loadConfig } from '../src/lib/config.js';
-import { fakeCtx, fakeMcpClient, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { atBeach, fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { Product } from '../src/types.js';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,10 +25,12 @@ const TICKET: Product = {
   price: { driver: 'stripe', stripe_price_id: 'price_ticket' },
 };
 
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
 function setup() {
   const driver = fakeStripeDriver();
-  const mcp = fakeMcpClient();
-  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? '[append @ "https://beach.test/ledger:shore-tickets" → 3 (slot 3)]' : '[written]'));
+  const mcp = fakeBeach();
+  atBeach(mcp);
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }
@@ -55,7 +57,7 @@ test('the link fills the form: the holder, and what the ticket is for and who gi
 test('a gift for one thing: one IN line at the shore, under the machine\'s own key, after the grain', async () => {
   const { app, driver, mcp } = setup();
   await pay(app, driver, { buyer_agent_id: 'ana', for: 'ghost-race', from: 'ben' }, 500);
-  const appends = mcp.calls.filter((c) => c.name === 'bsp' && c.args.append);
+  const appends = mcp.calls.filter((c) => c.name === 'bsp' && c.args.append && !c.args.spindle);
   assert.equal(appends.length, 1);
   const a = appends[0]!.args, entry = a.content as Record<string, string>;
   assert.equal(a.block, 'ledger:shore-tickets');
@@ -65,14 +67,14 @@ test('a gift for one thing: one IN line at the shore, under the machine\'s own k
   assert.equal(entry['6'], 'ana');
   const founding = mcp.calls.find((c) => c.name === 'bsp' && c.args.new_lock);
   assert.ok(founding && founding.args.block === 'ledger:shore-tickets', 'the ledger is founded latched to the machine\'s key where none stands');
-  const grainAt = mcp.calls.findIndex((c) => c.name === 'pscale_grain_reach'), lineAt = mcp.calls.findIndex((c) => c.name === 'bsp' && c.args.append);
+  const grainAt = mcp.calls.findIndex((c) => c.name === 'pscale_grain_reach'), lineAt = mcp.calls.findIndex((c) => c.name === 'bsp' && c.args.append && !c.args.spindle);
   assert.ok(grainAt >= 0 && grainAt < lineAt, 'the grain first, then the line');
 });
 
 test('the beach for a while: no for and no from reads anything, given by the holder; pence where there are pence', async () => {
   const { app, driver, mcp } = setup();
   await pay(app, driver, { buyer_agent_id: 'cai' }, 1050);
-  const entry = mcp.calls.find((c) => c.name === 'bsp' && c.args.append)!.args.content as Record<string, string>;
+  const entry = mcp.calls.find((c) => c.name === 'bsp' && c.args.append && !c.args.spindle)!.args.content as Record<string, string>;
   assert.match(entry._, /^IN — £10\.50 · from cai · for anything · held by cai · until /);
 });
 
@@ -80,7 +82,7 @@ test('a webhook told twice writes the line once', async () => {
   const { app, driver, mcp } = setup();
   const { hook } = await pay(app, driver, { buyer_agent_id: 'ana' }, 500);
   await hook();
-  assert.equal(mcp.calls.filter((c) => c.name === 'bsp' && c.args.append).length, 1);
+  assert.equal(mcp.calls.filter((c) => c.name === 'bsp' && c.args.append && !c.args.spindle).length, 1);
 });
 
 test('what the ticket is for must be a thing\'s name or anything, and who gives it a handle', async () => {
@@ -99,7 +101,7 @@ test('a product with no shore_ledger writes no line', async () => {
     driver.webhookEvents.set('sig', { kind: 'checkout-completed', driver_ref: `cs_${purchase_id}`, purchase_id, amount_cents: 500, currency: 'gbp' });
     await app.request('/webhook/stripe', { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': 'sig' }, body: '{}' });
   }
-  assert.equal(mcp.calls.filter((c) => c.name === 'bsp' && c.args.append).length, 0);
+  assert.equal(mcp.calls.filter((c) => c.name === 'bsp' && c.args.append && !c.args.spindle).length, 0);
 });
 
 test('the config takes shore_ledger as a block name', () => {
@@ -118,12 +120,12 @@ test('the config takes shore_ledger as a block name', () => {
 test('the two doors: for=beach keeps the beach live, written for the beach; as= names one column of a thing', async () => {
   const one = setup();
   await pay(one.app, one.driver, { buyer_agent_id: 'ana', for: 'beach' }, 100);
-  const b = one.mcp.calls.find((c) => c.name === 'bsp' && c.args.append)!.args.content as Record<string, string>;
+  const b = one.mcp.calls.find((c) => c.name === 'bsp' && c.args.append && !c.args.spindle)!.args.content as Record<string, string>;
   assert.match(b._, /^IN — £1 · from ana · for the beach · held by ana · until /);
   assert.equal(b['4'], 'the beach');
   const two = setup();
   await pay(two.app, two.driver, { buyer_agent_id: 'ana', for: 'coil', as: 'players' }, 500);
-  const p = two.mcp.calls.find((c) => c.name === 'bsp' && c.args.append)!.args.content as Record<string, string>;
+  const p = two.mcp.calls.find((c) => c.name === 'bsp' && c.args.append && !c.args.spindle)!.args.content as Record<string, string>;
   assert.match(p._, /^IN — £5 · from ana · for coil · players · held by ana · until /);
   const html = await (await two.app.request('/share/ticket?held_by=ana&for=coil&as=makers')).text();
   assert.match(html, /<input type="hidden" name="as" value="makers" \/>/);

@@ -21,7 +21,8 @@ import type { AppContext, Product } from '../types.js';
 import type { PurchaseRow } from '../lib/db.js';
 import * as rateLimit from '../lib/rate-limit.js';
 import { verifyGift } from '../drivers/gift.js';
-import { issueGrain } from '../lib/issuance.js';
+import { holds, issueGrain, ledgerOf, seatsFor } from '../lib/issuance.js';
+import { inTurn, lineWaits, turnOf } from '../lib/owed.js';
 import { readTerms, soldHere, type Priced, type Use } from '../lib/terms.js';
 import { boundAccount } from '../lib/connect.js';
 
@@ -92,7 +93,7 @@ function buyFormCopy(product: Product): { intro: string; submit: string; help: s
         submit: 'Continue to payment',
         help: forCharacter(product)
           ? 'You pay on Stripe. A moment later the seat is on the list under your character\'s name, and it shows beside your character at happyseaurchin.com/models.'
-          : 'You will be redirected to Stripe to complete payment. The grain arrives on the substrate after Stripe confirms the charge.',
+          : 'You pay on Stripe. The ticket is written in your name a moment after the payment goes through.',
       };
     case 'gift':
       return {
@@ -244,7 +245,7 @@ function nameCheckScript(beach: string): string {
 // each amount the law offers to choose from (the one the link asked for chosen, else the law's first), and where
 // the buyer came from, to go back to once paid
 type PricedForm = { priced: Priced; forWhat: string; amount: number; back?: string; direct?: { to: string; account: string; share: number } };
-const OPENS_WORDS = { live: 'its pages and live play, while it lasts', open: 'open play: its open games, its world and its teams, while it lasts',
+const OPENS_WORDS = { live: 'its pages and live play, while it lasts', open: 'open play, with whoever\u2019s there, while it lasts',
   seat: 'a seat: your name on its list of seats', colour: 'a colour\'s key: its keeper lets you in',
   cup: 'the making of one cup of it: the cup you make names this ticket', entry: 'a place in the cup, for you and the team you play in' } as const;
 function pricedBlock(f: PricedForm): string {
@@ -318,7 +319,7 @@ function renderBuyForm(product: Product, beach: string, prefill: { holder?: stri
     <label for="buyer_agent_id">${forCharacter(product)
       ? "Your character's name — exactly as it stands at the table, capitals and all. The seat goes to that character."
       : 'Your handle on the beach — exactly as it stands, capitals and all. The ticket goes to that name.'}</label>
-    <input id="buyer_agent_id" name="buyer_agent_id" type="text" required pattern="[a-zA-Z0-9_:.\\-]{2,128}" placeholder="e.g. brisa" autocapitalize="none" autocorrect="off" spellcheck="false"${holder ? ` value="${escapeHtml(holder)}"` : ''} />
+    <input id="buyer_agent_id" name="buyer_agent_id" type="text" required pattern="${product.shore_ledger ? '[A-Za-z0-9_\\-]{1,32}' : '[a-zA-Z0-9_:.\\-]{2,128}'}" placeholder="e.g. brisa" autocapitalize="none" autocorrect="off" spellcheck="false"${holder ? ` value="${escapeHtml(holder)}"` : ''} />
     ${shore}
     ${priced ? pricedBlock(priced) : ''}
     <p id="near" class="near" hidden></p>
@@ -368,6 +369,14 @@ function renderEmailStep(product: Product, buyer_agent_id: string): string {
 </html>`;
 }
 
+// NOTHING IS SOLD THAT COULD NOT BE WRITTEN DOWN: a shore ticket waits for its ledger to be this machine's own
+// (lib/issuance.ts hold), and for any line already paid for to land (lib/owed.ts lineWaits)
+const NOT_NOW = 'The beach\u2019s ledger cannot be written just now, so no ticket is sold until it can. It is tried again every few minutes: come back shortly.';
+async function canWrite(ctx: AppContext, product: Product): Promise<boolean> {
+  const ledger = ledgerOf(product);
+  return !ledger || ((await holds(ctx, ledger)) && !lineWaits(ctx, product.id));
+}
+
 function renderStatus(title: string, message: string, productId: string): string {
   return `<!doctype html>
 <html lang="en">
@@ -408,6 +417,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
         ...(product.price.driver === 'stripe' && product.price.terms ? { priced_by: product.price.terms } : {}),
       });
     }
+    if (!(await canWrite(ctx, product))) return c.html(renderStatus('Not just now', NOT_NOW, product.id), 503);
     // a shore ticket's link names its holder, what it is for and who gives it (/ticket on the beach's site)
     const terms = product.shore_ledger ? shoreTermsOf({ for: c.req.query('for'), from: c.req.query('from'), as: c.req.query('as'), kind: c.req.query('kind'), cup: c.req.query('cup') }) : {};
     const prefill = { holder: c.req.query('held_by') ?? '', ...(terms === 'invalid' ? {} : terms) };
@@ -435,6 +445,10 @@ export function purchaseRoutes(ctx: AppContext): Hono {
     if (!buyer_agent_id || !AGENT_ID_RE.test(buyer_agent_id)) {
       return c.json({ error: 'invalid_buyer_agent_id' }, 400);
     }
+    // a shore ticket opens nothing for a name the beach's engine cannot be asked about, so none is sold to one
+    if (product.shore_ledger && !HANDLE_RE.test(buyer_agent_id)) {
+      return c.json({ error: 'invalid_buyer_agent_id', note: 'a handle on the beach: letters, numbers, - and _, up to 32' }, 400);
+    }
     if (buyer_agent_id === ctx.config.agent.id || buyer_agent_id === bareId(ctx.config.agent.id)) {
       return c.json({ error: 'cannot_buy_from_self' }, 400);
     }
@@ -451,6 +465,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
       return c.json({ error: 'rate_limited', reason: decision.reason }, 429);
     }
 
+    if (!(await canWrite(ctx, product))) return c.json({ error: 'not_just_now', note: NOT_NOW }, 503);
     // A shore ticket keeps what it is for and who gives it with the purchase, for its line at the shore
     const terms = product.shore_ledger ? shoreTermsOf(body) : {};
     if (terms === 'invalid') return c.json({ error: 'invalid_shore_terms', note: 'for is a thing\'s name, beach or anything; from is a handle; as is makers, players or bringers; kind=cup or cup=<name> go with a game and without as' }, 400);
@@ -472,8 +487,10 @@ export function purchaseRoutes(ctx: AppContext): Hono {
           const fee = direct ? Math.round((amount * direct.share) / 100) : 0;
           notes = JSON.stringify({ shore: terms, priced: { amount, days: priced.days, opens: priced.opens, ...(priced.until ? { until: priced.until } : {}),
             ...(direct ? { direct: { to: direct.to, account: direct.account, fee } } : {}) } });
+          // Turning back at Stripe comes back to this form as it was filled in, still for the same thing
+          const form = new URLSearchParams({ held_by: buyer_agent_id, ...terms, amount: String(amount), ...(back ? { back } : {}) });
           return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined, notes,
-            { amount, currency: 'gbp', name: priced.name }, back, direct ? { account: direct.account, fee } : undefined);
+            { amount, currency: 'gbp', name: priced.name }, { back, form: `?${form}` }, direct ? { account: direct.account, fee } : undefined);
         }
         return handleStripe(ctx, c, product, buyer_agent_id, isJson, email || undefined, notes);
       }
@@ -493,7 +510,7 @@ export function purchaseRoutes(ctx: AppContext): Hono {
           ? 'Thanks — your seat is on its way. In a minute it shows beside your character at happyseaurchin.com/models, and the world keeps moving for the beats it covers. You can close this tab.'
           : product.bank_transfer
           ? 'Thanks. If you paid by card, your ticket arrives on the beach shortly. If you chose a bank transfer, send it with the details Stripe gave you: your ticket arrives when the money lands. You can close this tab.'
-          : 'Thanks. Your ticket grain will arrive on the substrate shortly. You can close this tab.',
+          : 'Thanks. Your ticket is being written in your name, and stands in a moment. You can close this tab.',
         product.id,
       ),
     );
@@ -523,6 +540,10 @@ async function lawsSale(ctx: AppContext, product: Product, termsUrl: string, ter
     return { error: 'not_sold_here', note: priced.machine === 'test'
       ? 'Its law takes no money yet: tickets for it are a test, written at the beach and never charged.'
       : 'Its law names another ticket machine.', status: 409 };
+  }
+  // A SEAT is sold only where this machine can write it: its list is to be the machine's own before anyone pays for a place
+  if (priced.opens.kind === 'seat' && !(await holds(ctx, seatsFor(forWhat)))) {
+    return { error: 'not_on_sale', note: `Its seats cannot be written at the beach, so none is on sale: ${seatsFor(forWhat).block} is not this machine's to write in.`, status: 409 };
   }
   // PAID DIRECT (brief:paid-direct 2.2): its line names a maker to be paid directly, so it is on sale only once that
   // maker has connected their own account here and Stripe says the account takes payments
@@ -574,7 +595,7 @@ async function handleStripe(
   email?: string,
   notes?: string,
   priced?: { amount: number; currency: string; name: string },
-  back?: string,
+  ways?: { back?: string; form: string }, // where a buyer goes once paid, and the form's own query if they turn back
   direct?: { account: string; fee: number },
 ): Promise<Response> {
   if (product.price.driver !== 'stripe') throw new Error('handleStripe called with wrong driver');
@@ -596,8 +617,8 @@ async function handleStripe(
       ...(email ? { email } : {}),
       ...(priced ? { priced } : {}),
       ...(direct ? { direct } : {}),
-      success_url: back ?? `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}/success?purchase=${purchase_id}`,
-      cancel_url: `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}/cancel?purchase=${purchase_id}`,
+      success_url: ways?.back ?? `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}/success?purchase=${purchase_id}`,
+      cancel_url: `${ctx.env.PUBLIC_URL}${SHARE}/${encodeURIComponent(product.id)}` + (ways?.form ?? `/cancel?purchase=${purchase_id}`),
     });
     driver_ref = result.driver_ref;
     checkout_url = result.checkout_url;
@@ -679,7 +700,7 @@ async function handleGift(
     .run(purchase_id, product.id, buyer_agent_id, nonce, now.toISOString(), `gift from ${gifter_agent_id}`);
   const purchase = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(purchase_id) as PurchaseRow;
 
-  const result = await issueGrain({ ctx, purchase, product, now });
+  const result = await inTurn(turnOf(buyer_agent_id), () => issueGrain({ ctx, purchase, product, now }));
   if (!result.ok) {
     return c.json({ error: 'grain_issuance_failed', reason: result.reason, purchase_id }, 502);
   }

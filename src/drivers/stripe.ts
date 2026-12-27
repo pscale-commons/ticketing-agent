@@ -194,6 +194,31 @@ export class StripeDriver implements PaymentDriver {
     return { refund_id: refund.id };
   }
 
+  // Every payment refunded since a moment, wherever the refund was made (this
+  // machine, the Dashboard, Stripe's app), and how much of each has gone back.
+  // A refund that failed or was cancelled gave nothing back.
+  async refundsSince(since: Date, account?: string): Promise<{ payment: string; amount: number }[]> {
+    const back = new Map<string, number>();
+    const asked = this.stripe.refunds.list(
+      { created: { gte: Math.floor(since.getTime() / 1000) }, limit: 100 },
+      account ? { stripeAccount: account } : undefined,
+    );
+    for await (const r of asked) {
+      const payment = typeof r.payment_intent === 'string' ? r.payment_intent : r.payment_intent?.id;
+      if (!payment || r.status === 'failed' || r.status === 'canceled') continue;
+      back.set(payment, (back.get(payment) ?? 0) + r.amount);
+    }
+    return [...back].map(([payment, amount]) => ({ payment, amount }));
+  }
+
+  async checkoutOf(payment: string, account?: string): Promise<string | null> {
+    const found = await this.stripe.checkout.sessions.list(
+      { payment_intent: payment, limit: 1 },
+      account ? { stripeAccount: account } : undefined,
+    );
+    return found.data[0]?.id ?? null;
+  }
+
   // The payer as a Stripe customer, found by email or made — a new one holds
   // its Beach handle as an invoice default, so later invoices carry it too.
   private async customerFor(email: string, handle: string, name?: string): Promise<{ id: string }> {
@@ -339,6 +364,9 @@ export class StripeDriver implements PaymentDriver {
       if (input.connect) return { kind: 'ignored', reason: 'connect-endpoint:invoice' };
       return parseInvoicePaid(event.data.object as Stripe.Invoice);
     }
+    // Money given back, in the Dashboard or anywhere: where the endpoint is
+    // told of it, the machine asks Stripe at once rather than at its next round
+    if (event.type === 'charge.refunded' || event.type.startsWith('refund.')) return { kind: 'refund' };
     // A card pays at once (checkout.session.completed, paid). A bank transfer
     // completes the checkout unpaid and pays when the money lands:
     // checkout.session.async_payment_succeeded, the same session, now paid.

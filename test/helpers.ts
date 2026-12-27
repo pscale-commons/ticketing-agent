@@ -2,11 +2,12 @@
 // payment driver. Keeps every test self-contained so we never need a live
 // MCP or live Stripe to run `npm test`.
 
+import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { openDb } from '../src/lib/db.js';
 import { GiftDriver } from '../src/drivers/gift.js';
 import { ManualDriver } from '../src/drivers/manual.js';
-import type { AgentConfig, AppContext, Env, Product } from '../src/types.js';
+import { newLive, type AgentConfig, type AppContext, type Env, type Product } from '../src/types.js';
 import type {
   CreateCheckoutInput,
   CreateCheckoutResult,
@@ -88,6 +89,7 @@ export function fakeCtx(overrides: FakeCtxOverrides = {}): AppContext {
     stripeDriver: overrides.stripeDriver === undefined ? fakeStripeDriver() : overrides.stripeDriver,
     giftDriver: new GiftDriver(),
     manualDriver: new ManualDriver(),
+    live: newLive(),
   };
 }
 
@@ -228,6 +230,130 @@ export function fakeMcpClient(): FakeMcpClient {
   };
 }
 
+// ── a beach, answering as bsp-mcp's router and the beach itself do ─────
+//
+// The words are the router's own, read off a local run of it and of the beach
+// on 27 December 2026: a block founded; a founding refused over one that
+// stands; an append under its key ('→ slot 3'), under another, under none, and
+// beneath an address where nothing stands; a grain reached, reached dry, and
+// refused for a name the beach knows by another spelling. `serve` answers the
+// beach's own address, as lib/pscale.ts readBlock asks it. Handles in `known`
+// have a presence at the beach. The rest is the fake client above.
+//
+//   down          the router and the beach are out of reach
+//   deaf          the beach answers a read with a failure
+//   shut          blocks whose writes fail, by name
+//   unlatchable   blocks the beach will not latch for this machine
+//   loseAnswer    the next append lands, and its answer is lost
+//   twice         the next append is sent twice by the router itself
+
+type Held = { key: string | null; root: Record<string, any> };
+export type FakeBeach = FakeMcpClient & {
+  held: Map<string, Held>;
+  known: Set<string>;
+  down: boolean;
+  deaf: boolean;
+  shut: Set<string>;
+  unlatchable: Set<string>;
+  loseAnswer: boolean;
+  twice: boolean;
+  lines(block: string): Record<string, string>[];
+  grain(issuer: string, buyer: string): Record<string, any> | undefined;
+  serve(url: string): Response;
+};
+
+export const BEACH = 'https://beach.happyseaurchin.com';
+const pairIdOf = (a: string, b: string): string => createHash('sha256').update([a, b].sort().join('|')).digest('hex').slice(0, 16);
+
+export function fakeBeach(): FakeBeach {
+  const inner = fakeMcpClient();
+  const held = new Map<string, Held>();
+  const own = /^(ledger|seats):/;
+  const beach: FakeBeach = {
+    ...inner,
+    held,
+    known: new Set(),
+    down: false,
+    deaf: false,
+    shut: new Set(),
+    unlatchable: new Set(),
+    loseAnswer: false,
+    twice: false,
+    lines: (block) => Object.entries(held.get(block)?.root ?? {}).filter(([k]) => /^\d+$/.test(k)).map(([, v]) => v as Record<string, string>),
+    grain: (issuer, buyer) => held.get(`grain:${pairIdOf(issuer, buyer)}`)?.root,
+    serve(url) {
+      if (beach.down) throw new Error('fetch failed');
+      if (beach.deaf) return Response.json({ error: 'fetch failed', code: 'handler_crash' }, { status: 500 });
+      const block = new URL(url).searchParams.get('block') ?? '', b = held.get(block);
+      return b ? Response.json(b.root) : Response.json({ error: `block "${block}" not found`, code: 'not_found' }, { status: 404 });
+    },
+    async callTool(name, args) {
+      if (beach.down) { inner.calls.push({ name, args }); throw new Error('fetch failed'); }
+      if (name === 'pscale_grain_reach') { inner.calls.push({ name, args }); return reach(args); }
+      const block = String(args.agent_id).startsWith('grain:') ? String(args.agent_id) : String(args.block ?? '');
+      if (name !== 'bsp' || !(own.test(block) || (block.startsWith('grain:') && args.content !== undefined))) return inner.callTool(name, args);
+      inner.calls.push({ name, args });
+      if (beach.shut.has(block)) return `Write rejected: Beach save rejected: 503`;
+      const b = held.get(block);
+      if (block.startsWith('grain:')) {
+        const [side, child] = String(args.spindle).split('.') as [string, string];
+        if (!b?.root[side]) return `Write rejected: no such side`;
+        b.root[side][child] = args.content;
+        return `[wrote point @ "${args.spindle}"]`;
+      }
+      if (args.append) {
+        const no = (why: string): string => `Append rejected: Beach append rejected: ${why}`;
+        if (args.spindle) {
+          if (!b) return no(`block "${block}" not found — append at a spindle grows an existing node, never creates the block`);
+          if (b.key && !args.secret) return no(`position "9" of "${block}" inherits the lock at its root, secret required`);
+          if (b.key && args.secret !== b.key) return no('secret does not match');
+          return no(`no node at "${args.spindle}" of "${block}" — append lands beneath an existing node; write the node first`);
+        }
+        if (b?.key && args.secret !== b.key) return no(`append to "${block}" requires the accumulator secret`);
+        const at = b ?? { key: null, root: { _: block } };
+        held.set(block, at);
+        const put = (): number => { const n = Object.keys(at.root).filter((k) => /^\d+$/.test(k)).length + 1; at.root[n] = { ...(args.content as object) }; return n; };
+        let slot = put();
+        if (beach.twice) { beach.twice = false; slot = put(); }
+        if (beach.loseAnswer) { beach.loseAnswer = false; throw new Error('fetch failed'); }
+        return `[append @ "${args.agent_id}/${block}" → slot ${slot}]\n[read-back — "${slot}" as its next reader receives it]`;
+      }
+      if (args.content !== undefined) {
+        if (b?.key) return `Write rejected: Beach save rejected: position "_" of "${block}" is locked, secret required`;
+        if (args.new_lock && beach.unlatchable.has(block)) return `Write rejected: Beach save rejected: a lock here can only be set with its own key`;
+        held.set(block, { key: args.new_lock ? String(args.new_lock) : null, root: { ...(args.content as object) } });
+        return `[wrote block @ ""]\n  ⓘ new: this write created "${block}"\nLock SET at the underscore of ${block}`;
+      }
+      throw new Error(`fakeBeach: a read of ${block} through the router`);
+    },
+  };
+  function reach(args: Record<string, unknown>): string {
+    const issuer = String(args.handle), buyer = String(args.partner_handle), pair = pairIdOf(issuer, buyer), side = issuer < buyer ? '1' : '2';
+    const spelling = beach.known.has(buyer) ? undefined : [...beach.known].find((k) => k.toLowerCase() === buyer.toLowerCase());
+    if (spelling) return `Reach refused — partner_handle="${buyer}" has no presence at ${BEACH}, but "${spelling}" does.\n\nRe-run with partner_handle="${spelling}".`;
+    const g = held.get(`grain:${pair}`) ?? { key: null, root: { _: args.description, 9: {} } };
+    if (!args.verify_only) {
+      if (beach.shut.has('grain:')) return 'Federated grain reach rejected: HTTP 503';
+      g.root[side] = { _: args.my_side_content };
+      g.root['9'][side] = issuer;
+      held.set(`grain:${pair}`, g);
+    }
+    return [args.verify_only ? '[verify_only] Would establish a new grain at the federated host.' : 'Grain reached (awaiting partner acceptance at the federated grain).', '',
+      `pair_id:        grain:${pair} on ${BEACH}`, `your side:      grain:${pair}:${side}@${BEACH}`, `partner side:   grain:${pair}:${side === '1' ? '2' : '1'}@${BEACH}`, 'state:          established'].join('\n');
+  }
+  return beach;
+}
+
+// The beach's own address answered by the fake, and everything else by `rest`; a test puts the real fetch back after
+export function atBeach(beach: FakeBeach, rest?: (u: URL) => Response | Promise<Response>): void {
+  globalThis.fetch = (async (url: string | URL) => {
+    const u = new URL(String(url));
+    if (u.origin === BEACH) return beach.serve(u.href);
+    if (rest) return rest(u);
+    throw new Error(`no network in the tests: ${u.origin}`);
+  }) as typeof fetch;
+}
+
 // ── fake payment driver ────────────────────────────────────────────────
 
 export type FakeStripeDriver = PaymentDriver & {
@@ -240,6 +366,9 @@ export type FakeStripeDriver = PaymentDriver & {
   refunds: CreateRefundInput[];
   invoices: CreateInvoiceInput[];
   lookups: Map<string, PaidLookup>;
+  // what Stripe holds as refunded: a payment, how much of it went back, the checkout it was made at, on which account
+  gone: { payment: string; amount: number; checkout: string; account?: string }[];
+  failNextLook?: Error;
   failNextCheckout?: Error;
   failNextRefund?: Error;
 };
@@ -284,6 +413,18 @@ export function fakeStripeDriver(): FakeStripeDriver {
     refunds,
     invoices,
     lookups,
+    gone: [],
+    async refundsSince(_since: Date, account?: string) {
+      if (driver.failNextLook) {
+        const err = driver.failNextLook;
+        driver.failNextLook = undefined;
+        throw err;
+      }
+      return driver.gone.filter((g) => g.account === account).map(({ payment, amount }) => ({ payment, amount }));
+    },
+    async checkoutOf(payment: string, account?: string) {
+      return driver.gone.find((g) => g.payment === payment && g.account === account)?.checkout ?? null;
+    },
     name: 'stripe',
     async lookupPaid(driver_ref: string): Promise<PaidLookup | null> {
       return lookups.get(driver_ref) ?? null;

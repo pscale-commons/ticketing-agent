@@ -12,14 +12,9 @@ import { randomUUID } from 'node:crypto';
 import type { AppContext } from '../types.js';
 import type { PurchaseRow } from '../lib/db.js';
 import * as rateLimit from '../lib/rate-limit.js';
-import { buildRevoked } from '../lib/envelope.js';
-import { revoke, determineSide } from '../lib/grain.js';
-import { derivePassphrase } from '../lib/grain-passphrase.js';
-import { issueGrain, issuerOf, issueForPayment, directOf, noted } from '../lib/issuance.js';
-
-function bareAgent(id: string): string {
-  return id.startsWith('agent:') ? id.slice('agent:'.length) : id;
-}
+import { issueGrain, issueForPayment, directOf, noted } from '../lib/issuance.js';
+import { inBuyersTurn, inTurn, turnOf } from '../lib/owed.js';
+import { takeBack } from '../lib/refund.js';
 
 function nowIso(now: Date): string {
   return now.toISOString().replace(/\.\d+Z$/, 'Z');
@@ -55,7 +50,8 @@ export function adminRoutes(ctx: AppContext): Hono {
       .prepare('SELECT * FROM purchases WHERE id = ?')
       .get(c.req.param('id')) as PurchaseRow | undefined;
     if (!row) return c.json({ error: 'not_found' }, 404);
-    return c.json(row);
+    const owed = ctx.db.prepare('SELECT what, since, next_at, tries FROM owed WHERE purchase_id = ?').all(row.id);
+    return c.json({ ...row, owed });
   });
 
   app.get('/rate-limit/:product_id', (c) => {
@@ -65,22 +61,25 @@ export function adminRoutes(ctx: AppContext): Hono {
     return c.json({ product_id: product.id, rate_limit: product.rate_limit ?? null, decision });
   });
 
-  // POST /admin/refund/:id — refund a paid or rate_limited purchase.
+  // POST /admin/refund/:id — give back a payment this machine took.
   //
-  //   * `paid`         → Stripe refund + grain revoke ([ticket-revoked at=... reason=...])
-  //                      The verifier picks up the revocation on its next tick and
-  //                      writes a fresh [ticket-rejected reason=revoked] audit entry.
-  //   * `rate_limited` → Stripe refund only (no grain was issued).
-  //   * any other status → 400.
+  //   * Stripe refund first (on the maker's own account for a direct sale, the
+  //     beach's fee given back with it); refused there, nothing else is touched.
+  //   * Then what the refund calls for (lib/refund.ts): the grain revoked
+  //     ([ticket-revoked at=... reason=...], which the verifier picks up on its
+  //     next tick) and, for a product with a shore_ledger, the sale's line again
+  //     with a minus sum. Either one the beach cannot take now is named in
+  //     `owed` and tried again each round; the refund stands meanwhile.
+  //   * `rate_limited` and `failed` were paid and got no ticket: the money alone.
   //
   // Body (optional): { "reason": "<short>" } — appears in the [ticket-revoked] envelope.
-  app.post('/refund/:id', async (c) => {
+  app.post('/refund/:id', (c) => inBuyersTurn(ctx, c.req.param('id'), async () => {
     const purchase_id = c.req.param('id');
     const row = ctx.db
       .prepare('SELECT * FROM purchases WHERE id = ?')
       .get(purchase_id) as PurchaseRow | undefined;
     if (!row) return c.json({ error: 'not_found' }, 404);
-    if (row.status !== 'paid' && row.status !== 'rate_limited') {
+    if (row.status !== 'paid' && row.status !== 'rate_limited' && row.status !== 'failed') {
       return c.json({ error: 'cannot_refund', status: row.status }, 400);
     }
 
@@ -90,7 +89,6 @@ export function adminRoutes(ctx: AppContext): Hono {
       return c.json({ error: 'reason_must_not_contain_whitespace' }, 400);
     }
 
-    // 1. Stripe refund (if applicable).
     let refund_id: string | null = null;
     if (row.driver === 'stripe') {
       if (!ctx.stripeDriver) {
@@ -113,76 +111,13 @@ export function adminRoutes(ctx: AppContext): Hono {
       }
     }
 
-    // 2. Grain revoke — only if a grain was actually issued (status === 'paid').
-    let revoked = false;
-    if (row.status === 'paid' && row.grain_pair_id) {
-      const product = ctx.config.products.find((p) => p.id === row.product_id);
-      const issuer_bare = product ? issuerOf(ctx, product) : bareAgent(ctx.config.agent.id);
-      const buyer_bare = bareAgent(row.buyer_agent_id);
-      const passphrase = derivePassphrase(ctx.env.TICKET_AGENT_SECRET, issuer_bare, buyer_bare);
-      const issuer_side = determineSide(issuer_bare, buyer_bare);
-      const revocation = buildRevoked({ at: nowIso(new Date()), reason });
-      try {
-        await revoke({
-          client: ctx.mcp,
-          pair_id: row.grain_pair_id,
-          issuer_side,
-          passphrase,
-          revocation,
-        });
-        revoked = true;
-      } catch (err) {
-        ctx.log.error(
-          { purchase_id, pair_id: row.grain_pair_id, err: (err as Error).message },
-          'admin/refund: stripe refunded but grain revoke FAILED — operator must reconcile',
-        );
-        // Stripe refund already succeeded; we don't unwind it. Mark the row
-        // refunded so we don't double-refund, and surface the inconsistency.
-        ctx.db
-          .prepare(
-            "UPDATE purchases SET status = 'refunded', refunded_at = ?, notes = ? WHERE id = ?",
-          )
-          .run(
-            new Date().toISOString(),
-            noted(row.notes, `refunded but grain revoke failed: ${(err as Error).message}`),
-            purchase_id,
-          );
-        return c.json({ error: 'grain_revoke_failed', stripe_refunded: true, refund_id }, 502);
-      }
-    }
-
-    // 3. Update the purchase row.
-    ctx.db
-      .prepare(
-        "UPDATE purchases SET status = 'refunded', refunded_at = ?, notes = ? WHERE id = ?",
-      )
-      .run(
-        new Date().toISOString(),
-        noted(row.notes, `refunded via /admin/refund: ${reason}` + (refund_id ? ` (stripe ${refund_id})` : '')),
-        purchase_id,
-      );
-
-    ctx.log.info(
-      {
-        purchase_id,
-        product_id: row.product_id,
-        buyer_agent_id: row.buyer_agent_id,
-        pair_id: row.grain_pair_id,
-        refund_id,
-        revoked,
-        reason,
-      },
-      'admin/refund: complete',
-    );
-
-    return c.json({
-      ok: true,
-      purchase_id,
-      refund_id,
-      revoked,
-      pair_id: row.grain_pair_id,
+    const done = await takeBack(ctx, row, {
+      reason,
+      note: `refunded via /admin/refund: ${reason}` + (refund_id ? ` (stripe ${refund_id})` : ''),
+      fee_back: true,
     });
-  });
+    return c.json({ ok: true, purchase_id, refund_id, pair_id: row.grain_pair_id, ...done });
+  }));
 
   // POST /admin/invoice — raise a Stripe invoice for an invoice-priced
   // product. Body: { product_id, buyer_agent_id, email, name?, amount_cents,
@@ -251,13 +186,17 @@ export function adminRoutes(ctx: AppContext): Hono {
   // issuance; on success the row is marked paid. :id is the purchase id, or
   // the Stripe invoice (in_…) or checkout session (cs_…) — and when the
   // machine holds no row for it at all, the sale is read back from Stripe,
-  // which is its record. Body (optional): { notes }.
+  // which is its record. The rounds do the same by themselves, a minute after
+  // the failure and on from there; this does it now. Body (optional): { notes }.
   app.post('/reissue/:id', async (c) => {
     const ref = c.req.param('id');
-    const row = (ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(ref) ??
-      ctx.db.prepare("SELECT * FROM purchases WHERE driver = 'stripe' AND driver_ref = ?").get(ref)) as PurchaseRow | undefined;
-    if (!row) return reissueFromStripe(c, ref);
-    const purchase_id = row.id;
+    const known = (ctx.db.prepare('SELECT id FROM purchases WHERE id = ?').get(ref) ??
+      ctx.db.prepare("SELECT id FROM purchases WHERE driver = 'stripe' AND driver_ref = ?").get(ref)) as { id: string } | undefined;
+    return known ? inBuyersTurn(ctx, known.id, () => reissue(c, known.id)) : reissueFromStripe(c, ref);
+  });
+
+  async function reissue(c: Context, purchase_id: string): Promise<Response> {
+    const row = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(purchase_id) as PurchaseRow;
     if (row.status === 'paid') return c.json({ ok: true, idempotent: true, purchase_id, pair_id: row.grain_pair_id });
     if (row.status !== 'failed') return c.json({ error: 'not_a_failed_purchase', status: row.status }, 400);
     const product = ctx.config.products.find((p) => p.id === row.product_id);
@@ -270,11 +209,18 @@ export function adminRoutes(ctx: AppContext): Hono {
     ctx.db.prepare('UPDATE purchases SET notes = ? WHERE id = ?').run(noted(row.notes, note), purchase_id);
     const fresh = ctx.db.prepare('SELECT * FROM purchases WHERE id = ?').get(purchase_id) as PurchaseRow;
 
-    const result = await issueGrain({ ctx, purchase: fresh, product });
+    // an older failure kept no sum, and Stripe is the record of it: a sale is never written for nothing
+    let sum: { amount_cents: number; currency: string } | undefined;
+    if (row.driver === 'stripe' && row.amount_cents === null && row.driver_ref && ctx.stripeDriver?.lookupPaid) {
+      const found = await ctx.stripeDriver.lookupPaid(row.driver_ref, directOf(row)?.account).catch(() => null);
+      if (!found?.paid) return c.json({ error: 'stripe_lookup_failed', note: 'what was paid is not known here, and Stripe did not say it was paid' }, 502);
+      sum = { amount_cents: found.amount_cents, currency: found.currency };
+    }
+    const result = await issueGrain({ ctx, purchase: fresh, product, ...sum });
     if (!result.ok) return c.json({ error: 'grain_issuance_failed', reason: result.reason }, 502);
     ctx.log.info({ purchase_id, product_id: product.id, pair_id: result.pair_id }, 'admin/reissue: ticket written');
     return c.json({ ok: true, purchase_id, pair_id: result.pair_id, issuer_side: result.issuer_side });
-  });
+  }
 
   async function reissueFromStripe(c: Context, ref: string): Promise<Response> {
     if (!/^(in|cs)_/.test(ref) || !ctx.stripeDriver?.lookupPaid) return c.json({ error: 'not_found' }, 404);
@@ -287,18 +233,19 @@ export function adminRoutes(ctx: AppContext): Hono {
     }
     if (!found) return c.json({ error: 'not_found' }, 404);
     if (!found.paid) return c.json({ error: 'not_paid' }, 400);
-    if (!found.buyer_agent_id) return c.json({ error: 'no_beach_handle' }, 400);
+    const buyer_agent_id = found.buyer_agent_id;
+    if (!buyer_agent_id) return c.json({ error: 'no_beach_handle' }, 400);
     const body = (await c.req.json().catch(() => ({}))) as { notes?: unknown };
-    const r = await issueForPayment(ctx, {
+    const r = await inTurn(turnOf(buyer_agent_id), () => issueForPayment(ctx, {
       ...(found.purchase_id ? { purchase_id: found.purchase_id } : {}),
       driver_ref: ref,
       product_id: found.product_id,
-      buyer_agent_id: found.buyer_agent_id,
+      buyer_agent_id,
       amount_cents: found.amount_cents,
       currency: found.currency,
       note: `reissued ${nowIso(new Date())} from Stripe ${ref}` +
         (typeof body.notes === 'string' && body.notes ? ` — ${body.notes}` : ''),
-    });
+    }));
     if ('ignored' in r) return c.json({ error: r.ignored }, 400);
     if ('error' in r) return c.json(r, 502);
     ctx.log.info({ ref, purchase_id: r.purchase_id, pair_id: r.pair_id }, 'admin/reissue: ticket written from Stripe');
@@ -307,7 +254,7 @@ export function adminRoutes(ctx: AppContext): Hono {
 
   // POST /admin/mark-paid/:id — operator confirms a manual (bank transfer)
   // payment and the agent issues the grain. Body (optional): { "notes": "..." }.
-  app.post('/mark-paid/:id', async (c) => {
+  app.post('/mark-paid/:id', (c) => inBuyersTurn(ctx, c.req.param('id'), async () => {
     const purchase_id = c.req.param('id');
     const row = ctx.db
       .prepare('SELECT * FROM purchases WHERE id = ?')
@@ -346,7 +293,7 @@ export function adminRoutes(ctx: AppContext): Hono {
       return c.json({ error: 'grain_issuance_failed', reason: result.reason }, 502);
     }
     return c.json({ ok: true, purchase_id, pair_id: result.pair_id, issuer_side: result.issuer_side });
-  });
+  }));
 
   return app;
 }

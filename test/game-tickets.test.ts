@@ -6,7 +6,7 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.js';
-import { fakeCtx, fakeMcpClient, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
+import { atBeach, fakeCtx, fakeBeach, fakeStripeDriver, TEST_PRODUCTS } from './helpers.js';
 import type { Product } from '../src/types.js';
 
 const ENGINE = 'https://site.test/api/engine';
@@ -57,8 +57,8 @@ const footy = (): Game => ({
 function setup() {
   engine();
   const driver = fakeStripeDriver();
-  const mcp = fakeMcpClient();
-  mcp.setResponse('bsp', (args: Record<string, unknown>) => (args.append ? `[append @ "https://beach.test/${String(args.block)}" → 4 (slot 4)]` : '[written]'));
+  const mcp = fakeBeach(), site = globalThis.fetch;
+  atBeach(mcp, (u) => site(u));
   const ctx = fakeCtx({ stripeDriver: driver, mcp, products: [...TEST_PRODUCTS, TICKET] });
   return { ctx, app: createApp(ctx), driver, mcp };
 }
@@ -71,15 +71,15 @@ async function pay(app: ReturnType<typeof createApp>, driver: ReturnType<typeof 
   driver.webhookEvents.set('sig', { kind: 'checkout-completed', driver_ref: `cs_${purchase_id}`, purchase_id, amount_cents: cents, currency: 'gbp' });
   await app.request('/webhook/stripe', { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': 'sig' }, body: '{}' });
 }
-const shoreLines = (mcp: ReturnType<typeof fakeMcpClient>) =>
-  mcp.calls.filter((c) => c.name === 'bsp' && c.args.append && c.args.block === 'ledger:shore-tickets').map((c) => (c.args.content as Record<string, string>)._);
+const shoreLines = (mcp: ReturnType<typeof fakeBeach>) =>
+  mcp.calls.filter((c) => c.name === 'bsp' && c.args.append && !c.args.spindle && c.args.block === 'ledger:shore-tickets').map((c) => (c.args.content as Record<string, string>)._);
 
-test('open play: the form says what a game\'s own ticket opens, its open games, its world and its teams', async () => {
+test('open play: the form says what a game\'s own ticket opens, playing with whoever is there', async () => {
   const { app } = setup();
   GAMES.footy = footy();
   const html = await (await app.request('/share/ticket?for=footy&held_by=Calm-Heron&from=Calm-Heron')).text();
   assert.match(html, /<dt>for<\/dt><dd>footy<\/dd>/);
-  assert.match(html, /open play: its open games, its world and its teams/);
+  assert.match(html, /<dt>opens<\/dt><dd>open play, with whoever’s there, while it lasts<\/dd>/);
   assert.match(html, /value="Calm-Heron"/);
 });
 

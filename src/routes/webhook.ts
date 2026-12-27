@@ -26,6 +26,9 @@ import type { PurchaseRow } from '../lib/db.js';
 import { WebhookSignatureError } from '../drivers/types.js';
 import * as rateLimit from '../lib/rate-limit.js';
 import { issueGrain, issueForPayment, directOf, noted } from '../lib/issuance.js';
+import { inTurn, turnOf } from '../lib/owed.js';
+import { lookForRefunds } from '../lib/refund.js';
+import type { WebhookEvent } from '../drivers/types.js';
 
 export function webhookRoutes(ctx: AppContext): Hono {
   const app = new Hono();
@@ -44,7 +47,7 @@ export function webhookRoutes(ctx: AppContext): Hono {
     const rawBody = await c.req.text();
     const signature = c.req.header('stripe-signature') ?? null;
 
-    let event;
+    let event: WebhookEvent;
     try {
       event = ctx.stripeDriver.verifyWebhook({ rawBody, signature, ...(connect ? { connect } : {}) });
     } catch (err) {
@@ -60,14 +63,22 @@ export function webhookRoutes(ctx: AppContext): Hono {
       return c.json({ ok: true, ignored: event.reason });
     }
 
+    if (event.kind === 'refund') {
+      await lookForRefunds(ctx);
+      return c.json({ ok: true, refunds: 'asked' });
+    }
     if (event.kind === 'renewal') {
-      const r = await issueForPayment(ctx, { ...event, note: 'subscription renewal' });
+      const r = await inTurn(turnOf(event.buyer_agent_id), () => issueForPayment(ctx, { ...event, note: 'subscription renewal' }));
       return c.json('issued' in r ? { ok: true, renewed: true, pair_id: r.pair_id } : r);
     }
     if (event.kind === 'dashboard-invoice') {
-      return c.json(await issueForPayment(ctx, { ...event, note: 'dashboard invoice' }));
+      return c.json(await inTurn(turnOf(event.buyer_agent_id), () => issueForPayment(ctx, { ...event, note: 'dashboard invoice' })));
     }
+    const known = ctx.db.prepare('SELECT buyer_agent_id FROM purchases WHERE id = ?').get(event.purchase_id) as { buyer_agent_id: string } | undefined;
+    return inTurn(turnOf(known?.buyer_agent_id ?? event.buyer_agent_id ?? event.purchase_id), () => completed(c, event));
+  }
 
+  async function completed(c: Context, event: Extract<WebhookEvent, { kind: 'checkout-completed' }>) {
     const { purchase_id, driver_ref, amount_cents, currency } = event;
 
     const row = ctx.db

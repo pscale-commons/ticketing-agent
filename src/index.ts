@@ -9,7 +9,8 @@ import { GiftDriver } from './drivers/gift.js';
 import { ManualDriver } from './drivers/manual.js';
 import { createApp } from './server.js';
 import * as verifier from './lib/verifier.js';
-import type { AppContext } from './types.js';
+import * as rounds from './lib/rounds.js';
+import { newLive, type AppContext } from './types.js';
 import type { PaymentDriver } from './drivers/types.js';
 
 async function main() {
@@ -53,7 +54,7 @@ async function main() {
   const giftDriver = new GiftDriver();
   const manualDriver = new ManualDriver();
 
-  const ctx: AppContext = { env, log, config, db, mcp, stripeDriver, giftDriver, manualDriver };
+  const ctx: AppContext = { env, log, config, db, mcp, stripeDriver, giftDriver, manualDriver, live: newLive() };
   const app = createApp(ctx);
 
   const verifierHandle = verifier.start(ctx);
@@ -65,6 +66,8 @@ async function main() {
     },
     'verifier started',
   );
+
+  const roundsHandle = rounds.start(ctx);
 
   const server = serve({ fetch: app.fetch, port: env.PORT }, (info) => {
     log.info({ port: info.port, public_url: env.PUBLIC_URL }, 'ticketing-agent listening');
@@ -78,6 +81,7 @@ async function main() {
   const shutdown = (signal: string) => {
     log.info({ signal }, 'shutting down');
     verifierHandle.stop();
+    roundsHandle.stop();
     server.close(() => {
       db.close();
       process.exit(0);

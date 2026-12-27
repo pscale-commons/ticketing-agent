@@ -71,6 +71,9 @@ export type WebhookEvent =
       amount_cents: number;
       currency: string;
     }
+  // Money went back to a payer. Only the word that it did is taken from the
+  // event: what went back, and how much, is read from Stripe (lib/refund.ts).
+  | { kind: 'refund' }
   | { kind: 'ignored'; reason: string };
 
 export type VerifyWebhookInput = {
@@ -131,6 +134,10 @@ export interface PaymentDriver {
   createRefund(input: CreateRefundInput): Promise<CreateRefundResult>;
   createInvoice?(input: CreateInvoiceInput): Promise<CreateInvoiceResult>;
   lookupPaid?(driver_ref: string, account?: string): Promise<PaidLookup | null>;
+  // Every payment refunded since a moment, with how much of it has gone back in
+  // all, and the driver_ref of the checkout a payment was made at
+  refundsSince?(since: Date, account?: string): Promise<{ payment: string; amount: number }[]>;
+  checkoutOf?(payment: string, account?: string): Promise<string | null>;
   // PAID DIRECT: a connected account for a handle (its metadata names the
   // handle, so a lost database is mended from Stripe), the hosted onboarding
   // link, the account's state, and the handle let go
